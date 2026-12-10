@@ -1,0 +1,30 @@
+import { expect, test } from "bun:test"
+import { captureUpstreamRequests } from "./fixtures/wire"
+import { CCPA_API_VERSION } from "../src/constants"
+
+test("the real loader emits CPA model IDs, a verified entitlement and countTokens on CCPA", async () => {
+  const capture = await captureUpstreamRequests()
+  const ccpa = capture.requests.find((r) => r.scenario === "default-ccpa-generation")!
+  expect(ccpa.path).toBe(`/${CCPA_API_VERSION}:generateContent`)
+  const broad = ccpa.body as any
+  expect(broad.model).toBe("claude-fixture")
+  expect(broad.request.labels.model_enum).toBe("MODEL_CLAUDE_FIXTURE")
+  expect(broad.requestId).toMatch(/^agent\/[0-9a-f-]+\/\d+\/[0-9a-f-]+\/\d+$/)
+  expect(broad.request.sessionId).toMatch(/^-?\d+$/)
+  expect(broad.request.generationConfig.maxOutputTokens).toBe(4096)
+  expect(broad.request.toolConfig.functionCallingConfig.mode).toBe("VALIDATED")
+  expect(broad.enabledCreditTypes).toBeUndefined()
+  const ai = capture.requests.find((r) => r.scenario === "explicit-aicode-generation" && r.path.endsWith(":generateContent"))!.body as any
+  expect(ai.request).toBeUndefined()
+  expect(ai.model).toBeUndefined()
+  expect(ai.aicode).toEqual({ experience: "fixture-experience" })
+  expect(ai.entitlement).toEqual({ userTier: "g1-pro-tier" })
+  expect(ai.toolConfig?.functionCallingConfig?.mode).not.toBe("VALIDATED")
+  const count = capture.requests.filter((r) => r.scenario === "count-tokens-with-aicode-enabled")
+  expect(count).toHaveLength(1)
+  expect(count[0].path).toBe(`/${CCPA_API_VERSION}:countTokens`)
+  expect((count[0].body as any).request.model).toBe("models/claude-fixture")
+  for (const request of capture.requests) {
+    expect(Object.keys(request.headers).some((key) => key.startsWith("x-magpie-"))).toBe(false)
+  }
+})

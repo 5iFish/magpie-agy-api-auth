@@ -1,0 +1,37 @@
+{
+  "name": "magpie-agy-api-auth",
+  "version": "0.1.7",
+  "description": "非官方 Magpie Antigravity provider。对话客户端需安装并使用 Antigravity CLI（agy）；Magpie 插件宿主无需安装 agy。登录并选模型后，由插件直连 Google Code Assist，支持多账号、动态模型和按需额度管理。",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/5iFish/magpie-agy-api-auth.git"
+  },
+  "homepage": "https://github.com/5iFish/magpie-agy-api-auth#readme",
+  "bugs": {
+    "url": "https://github.com/5iFish/magpie-agy-api-auth/issues"
+  },
+  "keywords": ["magpie", "magpie-plugin", "antigravity", "agy", "agy-cli", "google-code-assist", "oauth"],
+  "files": ["dist/index.js", "LICENSE"],
+  "type": "module",
+  "main": "./dist/index.js",
+  "exports": {
+    "./server": "./dist/index.js",
+    ".": "./dist/index.js"
+  },
+  "scripts": {
+    "build": "bun build src/index.ts --outfile dist/index.js --target bun --format esm",
+    "test": "bun test"
+  },
+  "magpie": {
+    "name": "Antigravity (Code Assist API) — Unofficial",
+    "summary": {
+      "en": "Unofficial, community-maintained provider that directly calls Google Code Assist. Google may restrict or suspend accounts; not reviewed or endorsed by Magpie.",
+      "zh": "非官方社区插件，直接调用 Google Code Assist；Google 可能限制或暂停账号。本插件未经 Magpie 项目审核或背书。"
+    },
+    "icon": "https://raw.githubusercontent.com/yetone/magpie/main/site/public/icons/antigravity-color.svg",
+    "options": {
+      "pollCooldownMinutes": 0
+    }
+  }
+}
