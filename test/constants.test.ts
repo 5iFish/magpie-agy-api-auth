@@ -62,7 +62,7 @@ test("defaultDeps uses the documented public URLs and local state directory", ()
     ccpaProdBase: "https://cloudcode-pa.googleapis.com",
     aicodeBase: "https://aicode.googleapis.com",
     stateDir: path.join("workspace", "agy-cpa-state"),
-    userAgent: "magpie-agy-api-auth (compatible with Antigravity Hub 2.40.0; cl=1042482837)",
+    userAgent: "antigravity/hub/2.40.0 (aidev_client; os_type=darwin; arch=arm64; cl=1042482837)",
   })
   expect(constants.CCPA_API_VERSION).toBe("v1internal")
   expect(constants.AICODE_API_VERSION).toBe("v1alpha")
@@ -94,8 +94,8 @@ test("defaultDeps defaults to Antigravity OAuth client and honors runtime enviro
   expect(withCredentials.oauthClientSecret).toBe(runtimeSecret)
 })
 
-test("userAgentOf identifies the plugin and Hub compatibility and accepts safe overrides", () => {
-  const expected = "magpie-agy-api-auth (compatible with Antigravity Hub 2.40.0; cl=1042482837)"
+test("userAgentOf matches CLIProxyAPI fallback and accepts safe overrides", () => {
+  const expected = "antigravity/hub/2.40.0 (aidev_client; os_type=darwin; arch=arm64; cl=1042482837)"
   expect(userAgentOf()).toBe(expected)
   expect(userAgentOf("  local-test  ")).toBe("local-test")
   expect(userAgentOf("antigravity/hub/2.38.0 (aidev_client)")).toBe("antigravity/hub/2.38.0 (aidev_client)")

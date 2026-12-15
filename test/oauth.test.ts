@@ -78,7 +78,7 @@ beforeEach(async () => {
     ccpaBase: origin,
     ccpaProdBase: `${origin}/not-used`,
     aicodeBase: `${origin}/not-used`,
-    userAgent: userAgentOf("local-fixture"),
+    userAgent: userAgentOf(),
     stateDir: "unused-by-auth",
   }
 })
@@ -172,6 +172,7 @@ test("refresh reports returned scope and retains the verified token if none is r
     client_id: "fixture-client", client_secret: "fixture-secret", grant_type: "refresh_token",
     refresh_token: "existing-refresh", scope: "requested-scope",
   })
+  expect(requests[0].headers["user-agent"]).toBe(userAgentOf())
 })
 
 test("packed refresh and project fields round-trip and bare tokens stay bare", () => {
@@ -227,6 +228,7 @@ test("project discovery sends ANTIGRAVITY ideType metadata and resolves paidTier
     authorization: "Bearer fixture-access", "user-agent": deps.userAgent,
   } })
   expect(requests[0].headers.connection).not.toBe("close")
+  expect(requests[0].headers["user-agent"]).toBe(userAgentOf())
   expect(JSON.parse(requests[0].body)).toEqual({
     metadata: { ideType: "ANTIGRAVITY" },
     mode: "FULL_ELIGIBILITY_CHECK",

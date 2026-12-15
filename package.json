@@ -1,6 +1,6 @@
 {
   "name": "magpie-agy-api-auth",
-  "version": "0.1.7",
+  "version": "0.1.8",
   "description": "非官方 Magpie Antigravity provider。对话客户端需安装并使用 Antigravity CLI（agy）；Magpie 插件宿主无需安装 agy。登录并选模型后，由插件直连 Google Code Assist，支持多账号、动态模型和按需额度管理。",
   "license": "MIT",
   "repository": {

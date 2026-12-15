@@ -3,7 +3,7 @@ import { mkdtemp, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import type { StoredAuth } from "../src/auth/token-manager"
-import { defaultDeps } from "../src/deps"
+import { defaultDeps, userAgentOf } from "../src/deps"
 import { seedModels } from "../src/models/seed"
 import { createPlugin } from "../src/plugin"
 import { extractSearchPages, pickSearchModel, SearchRefusalError } from "../src/search/google"
@@ -146,6 +146,7 @@ test("search.google executes CCPA web_search with groundingChunks, respects coun
   expect(hits).toHaveLength(1)
   expect(hits[0].route).toBe("/ccpa/v1internal:generateContent")
   expect(hits[0].headers.get("Authorization")).toBe("Bearer broad-access")
+  expect(hits[0].headers.get("User-Agent")).toBe(userAgentOf())
   expect(hits[0].headers.get("X-Goog-User-Project")).toBeNull()
   const sent = JSON.parse(hits[0].body)
   expect(sent.model).toBe("gemini-3.5-flash-lite")

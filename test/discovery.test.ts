@@ -86,7 +86,7 @@ beforeEach(async () => {
     now: () => 1_800_000_000_000, oauthClientId: "fixture-client", oauthClientSecret: "",
     authURL: server.url.href, tokenURL: server.url.href, userInfoURL: server.url.href,
     ccpaBase: server.url.origin, ccpaProdBase: server.url.origin, aicodeBase: server.url.origin,
-    userAgent: userAgentOf("discovery-fixture"), stateDir: await mkdtemp(path.join(tmpdir(), "agy-discovery-")),
+    userAgent: userAgentOf(), stateDir: await mkdtemp(path.join(tmpdir(), "agy-discovery-")),
   }
 })
 
@@ -153,7 +153,7 @@ test("AICode config decodes experience models and fetches the primary license ti
   ])
   for (const { headers } of requests) {
     expect(headers.get("Authorization")).toBe("Bearer aicode-access")
-    expect(headers.get("User-Agent")).toBe("discovery-fixture")
+    expect(headers.get("User-Agent")).toBe(userAgentOf())
     expect(headers.get("X-Goog-Api-Client")).toBeNull()
     expect(headers.get("X-Goog-User-Project")).toBe("quota-project")
   }
@@ -171,6 +171,7 @@ test("CCPA posts the project and parses ModelDetails, groups, and web search IDs
   expect(requests).toHaveLength(1)
   expect(requests[0]).toMatchObject({ path: ccpaPath, method: "POST", body: { project: "auth-project" } })
   expect(requests[0].headers.get("Authorization")).toBe("Bearer broad-access")
+  expect(requests[0].headers.get("User-Agent")).toBe(userAgentOf())
   expect(result.entries["gemini-4-carbon"]).toMatchObject({
     displayName: "Carbon", inputTokenLimit: 1048576, outputTokenLimit: 65536, enumName: "MODEL_CARBON",
     thinkingLevels: ["max"], inputModalities: ["image", "document"], supportsAdaptiveThinking: true,

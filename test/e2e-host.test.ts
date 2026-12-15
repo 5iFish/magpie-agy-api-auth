@@ -14,6 +14,7 @@ async function manifest() {
 
 test("the package exposes a loadable ESM server and root entry", async () => {
   const pkg = await manifest()
+  expect(pkg.version).toBe("0.1.8")
   expect(pkg.type).toBe("module")
   expect(pkg.main).toBe("./dist/index.js")
   expect(pkg.exports["./server"]).toBe(pkg.main)
