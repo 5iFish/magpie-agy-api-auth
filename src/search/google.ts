@@ -4,7 +4,7 @@ import { asRecord, asText, OAuthRequestError, requireActive, splitRefresh } from
 import { TokenExpiredError, type StoredAuth, type TokenManager } from "../auth/token-manager"
 import { CCPA_API_VERSION, PROVIDER_ID } from "../constants"
 import type { Deps } from "../deps"
-import { normalizeModelID, resolveReroute, resolveVariantModel, supportsNativeWebSearch } from "../models/catalog"
+import { normalizeModelID, resolveReroute, resolveVariantModel, searchDisabled, supportsNativeWebSearch } from "../models/catalog"
 import { readErrorBody, redactErrorBody } from "../protocol/errors"
 import { frameCCPA, upstreamProject } from "../protocol/request"
 import { unwrapAICodeBody } from "../protocol/response"
@@ -63,12 +63,17 @@ export function pickSearchModel(catalog?: ModelCache): { model: string; modelEnu
   const resolve = (raw: string) => {
     const base = resolveReroute(catalog ?? { reroutes: {} }, raw)
     const sent = resolveVariantModel(catalog, base, "")
-    const modelEnum = asText(catalog?.modelEnums[sent]) || asText(catalog?.modelEnums[base]) || asText(catalog?.modelEnums[raw])
+    const modelEnum = asText(catalog?.modelEnums[sent]) || (sent === base ? asText(catalog?.modelEnums[raw]) : "")
     return { model: sent || base || raw, modelEnum }
   }
   const rankCandidates = (ids: readonly string[]) => ids
     .map(normalizeModelID)
-    .filter((id) => id && supportsNativeWebSearch(id, catalog?.models[id]?.modalities.output))
+    .filter((id) => {
+      const { model } = resolve(id)
+      return !searchDisabled(catalog, id) && !searchDisabled(catalog, model) &&
+        supportsNativeWebSearch(id, catalog?.models[id]?.modalities.output) &&
+        supportsNativeWebSearch(model, catalog?.models[model]?.modalities.output)
+    })
     .sort((a, b) => searchModelRank(a) - searchModelRank(b))
 
   const advertised = rankCandidates(catalog?.webSearchModelIds ?? [])
@@ -81,6 +86,11 @@ export function pickSearchModel(catalog?: ModelCache): { model: string; modelEnu
   )
   if (discovered.length) return resolve(discovered[0])
 
+  const members = rankCandidates(Object.values(catalog?.variantModels ?? {}).flatMap((levels) => Object.values(levels)))
+  if (members.length) return resolve(members[0])
+  if (catalog && (catalog.searchDisabled?.length || Object.values(catalog.models).some((m) => m.searches === false))) {
+    throw new SearchRefusalError(400, "No discovered model allows web search.")
+  }
   return resolve(DEFAULT_SEARCH_MODEL)
 }
 

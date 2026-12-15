@@ -271,8 +271,8 @@ export function createSignatureReplay(now: () => number) {
         if (observed.original) {
           const result = results.get(id)
           if (results.has(id) && (!result || result.value.name !== value.name)) continue
-          clean[field] = value
-          if (result) {
+          clean[field] = claude ? { ...value, id } : value
+          if (result && !claude) {
             const { id: _id, ...restored } = result.value
             result.clean[result.field] = restored
           }

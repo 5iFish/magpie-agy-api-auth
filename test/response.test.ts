@@ -300,3 +300,21 @@ test("grounding_metadata and citation_metadata subfields are normalized to camel
     }],
   })
 })
+
+test("image parts retain bytes, MIME type and file references in unary and streamed replies", async () => {
+  const parts = [{ inline_data: { mime_type: "image/png", data: "AQID" } }, { file_data: { mime_type: "image/jpeg", file_uri: "fixture:jpg" } }]
+  const expected = reply([{ inlineData: { mimeType: "image/png", data: "AQID" } }, { fileData: { mimeType: "image/jpeg", fileUri: "fixture:jpg" } }])
+  const data = { response: reply(parts) }
+  expect(JSON.parse(unwrapAICodeBody(JSON.stringify(data)))).toEqual(expected)
+  const frame = await new Response(rewriteSSE(new Response(event(data)).body!)).text()
+  expect(JSON.parse(frame.slice(6))).toEqual(expected)
+})
+
+test.each([[{ code: 14, status: "UNAVAILABLE" }, 503], [{ status_code: 503 }, 503], [{ code: 999 }, 502], [{ code: false, status: "INVALID_ARGUMENT" }, 400], [{ code: 8 }, 429]] as const)(
+  "SSE maps wrapped error %j to an HTTP code without replaying earlier events", async (error, code) => {
+    const first = event(reply([{ text: "partial" }]))
+    const wire = first + `data: {"response":{\ndata: "error":${JSON.stringify(error)}}}\n\n`
+    const output = await new Response(rewriteSSE(new Response(wire).body!)).text()
+    expect(output).toBe(first + event({ error: { ...error, code } }))
+  },
+)

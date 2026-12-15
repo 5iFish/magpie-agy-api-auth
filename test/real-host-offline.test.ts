@@ -6,7 +6,7 @@ import path from "node:path"
 import { pathToFileURL } from "node:url"
 
 const root = path.resolve(import.meta.dir, "..")
-const host = path.resolve(root, "../magpie-src/internal/plugin/host.js")
+const host = path.resolve(process.env.MAGPIE_SRC || path.join(root, "../magpie-src"), "internal/plugin/host.js")
 
 test.skipIf(!existsSync(host))("the real Magpie host keeps an uncached, expired AGY account offline for listings and Usage", async () => {
   const directory = await mkdtemp(path.join(tmpdir(), "agy-real-host-"))

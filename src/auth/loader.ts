@@ -3,11 +3,11 @@ import { setTimeout as sleep } from "node:timers/promises"
 import { isDeepStrictEqual } from "node:util"
 import { AICODE_API_VERSION, CCPA_API_VERSION } from "../constants"
 import type { Deps } from "../deps"
-import { normalizeModelID, resolveReroute, resolveVariantModel } from "../models/catalog"
+import { normalizeModelID, resolveReroute, resolveVariantModel, searchDisabled } from "../models/catalog"
 import { classify, errorInfoReasons, readErrorBody, redactErrorBody, safeErrorResponse } from "../protocol/errors"
 import { createAgentEnvelopeCache } from "../protocol/envelope"
 import { frameAICode, frameCCPA, normalizeGeminiRequest, pickRequestType, requestThinkingLevel, requiresV1InternalRoute, upstreamProject } from "../protocol/request"
-import { rewriteSSE, unwrapAICodeBody } from "../protocol/response"
+import { inBandStatus, rewriteSSE, unwrapAICodeBody } from "../protocol/response"
 import { sanitizeToolSchemas } from "../protocol/schema"
 import { createSignatureReplay } from "../protocol/signature"
 import { applyPassiveExhaustion } from "../quota/adapter"
@@ -139,10 +139,28 @@ export function buildLoader(deps: Deps, tm: TokenManager, opts: LoaderOptions, s
         const state = await readStateForNetwork(deps.stateDir, accountId)
         const { model: catalog, quotaResetRevision: resetRevision = 0 } = state
         const model = resolveReroute(catalog ?? { reroutes: {} }, route.model)
-        const effort = asText(catalog?.models[model]?.variants?.[requestedEffort]?.thinkingLevel) || requestedEffort
-        const effectiveLevel = requestThinkingLevel(gemini, effort)
+        let effort = asText(catalog?.models[model]?.variants?.[requestedEffort]?.thinkingLevel) || requestedEffort
+        let effectiveLevel = requestThinkingLevel(gemini, effort)
         const sentModel = resolveVariantModel(catalog, model, effectiveLevel)
-        const modelEnum = asText(catalog?.modelEnums[sentModel]) || asText(catalog?.modelEnums[model]) || asText(catalog?.modelEnums[route.model])
+        const switched = model.startsWith("gemini-") && sentModel !== model
+        if (switched && effectiveLevel) {
+          const resolved = Object.entries(catalog?.variantModels?.[model] ?? {}).find(([, id]) => id === sentModel)?.[0]
+          if (resolved === "tiered") {
+            const levels = catalog?.models[model]?.variants ?? {}
+            if (Object.keys(levels).length && !Object.hasOwn(levels, effectiveLevel)) return problem(400, "Unsupported tiered thinking level.")
+          } else if (resolved && resolved !== effectiveLevel) {
+            effectiveLevel = effort = resolved
+            const config = asRecord(gemini.generationConfig)
+            const thinking = asRecord(config?.thinkingConfig)
+            if (thinking) gemini.generationConfig = { ...config, thinkingConfig: { ...thinking, thinkingLevel: resolved } }
+          }
+        }
+        if (searchDisabled(catalog, sentModel) && Array.isArray(gemini.tools) && gemini.tools.some((tool) =>
+          asRecord(tool)?.googleSearch != null || asRecord(tool)?.googleSearchRetrieval != null)) {
+          return problem(400, "Web search is disabled for the selected model.")
+        }
+        const modelEnum = asText(catalog?.modelEnums[sentModel]) || (switched ? "" :
+          asText(catalog?.modelEnums[model]) || asText(catalog?.modelEnums[route.model]))
         const mustUseCCPA = route.countTokens || requiresV1InternalRoute(gemini, effort)
         try { gemini = sanitizeToolSchemas(gemini, { flattenUnions: isCreditsModel(sentModel) }) }
         catch { return problem(400, "The request contains an invalid or unsupported schema.") }
@@ -160,7 +178,7 @@ export function buildLoader(deps: Deps, tm: TokenManager, opts: LoaderOptions, s
         const beforeQuotaProject = quotaProjectOf(before)
         const wantAICode = opts.preferAICode() && !mustUseCCPA && paidTierOf(before, catalog) !== ""
         const cooldownUntil = route.countTokens ? 0 : activeQuotaCooldownUntil(state, beforeQuotaProject, [route.model, model, sentModel], deps.now())
-        const aicodeExperience = asText(catalog?.experiences[sentModel]) || asText(catalog?.experiences[model])
+        const aicodeExperience = asText(catalog?.experiences[sentModel]) || (switched ? "" : asText(catalog?.experiences[model]))
         const creditsCatalogEligible = (activeMode: "aicode" | "ccpa") => activeMode === "aicode"
           ? catalog?.source === "aicode" && catalog.models[model]?.id === model && !!aicodeExperience
           : (catalog?.source === "ccpa" || catalog?.source === "aicode") && catalog.models[model]?.id === model
@@ -230,7 +248,8 @@ export function buildLoader(deps: Deps, tm: TokenManager, opts: LoaderOptions, s
           model: sentModel, modelEnum, requestType,
           contents: clean.contents, labels: clean.labels, now: deps.now(),
         })
-        const outputLimit = catalog?.outputLimits?.[sentModel] ?? catalog?.models[model]?.limit.output
+        const outputLimit = switched && !effectiveLevel ? undefined :
+          catalog?.outputLimits?.[sentModel] ?? (switched ? undefined : catalog?.models[model]?.limit.output)
         const frame = {
           gemini: clean, model: sentModel, modelEnum, project, sessionId, requestType, envelope,
           experience, userTier: "", verifiedUserTier: paidTierOf(auth, catalog),
@@ -296,8 +315,7 @@ export function buildLoader(deps: Deps, tm: TokenManager, opts: LoaderOptions, s
           let parsed: Record<string, unknown> | undefined
           try { parsed = asRecord(JSON.parse(raw)) } catch {}
           const errObj = asRecord(parsed?.error) ?? asRecord(asRecord(parsed?.response)?.error)
-          const inBandStatus = errObj?.code === 429 || errObj?.code === "429" || errObj?.status === "RESOURCE_EXHAUSTED" ? 429 : status
-          if (inBandStatus === 429) {
+          if (errObj && inBandStatus(errObj) === 429) {
             const decision = classify(429, raw, new Headers(), deps.now())
             if (decision.kind === "exhausted" && await sameProjectAccount(signal)) {
               await recordPassiveExhaustion(decision).catch(() => {})

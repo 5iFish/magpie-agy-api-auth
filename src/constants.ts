@@ -26,8 +26,8 @@ export const CCPA_API_VERSION = "v1internal"
 export const AICODE_BASE = "https://aicode.googleapis.com"
 export const AICODE_API_VERSION = "v1alpha"
 
-export const DEFAULT_UA_VERSION = "2.37.0"
-export const DEFAULT_UA_CL = "1033035865"
+export const DEFAULT_UA_VERSION = "2.40.0"
+export const DEFAULT_UA_CL = "1042482837"
 
 export const DEFAULT_POLL_COOLDOWN_MIN = 0
 export const MIN_POLL_COOLDOWN_MIN = 0

@@ -27,6 +27,8 @@ export interface ModelCache {
   reroutes: Record<string, string>
   userTier: string
   experiences: Record<string, string>
+  nativeFamilies?: string[]
+  searchDisabled?: string[]
   variantModels?: Record<string, Record<string, string>>
   outputLimits?: Record<string, number>
   webSearchModelIds?: string[]
@@ -384,7 +386,7 @@ function projectModel(entry: Record<string, unknown>): StoredCatalogModel | unde
     ...(former?.length ? { former } : {}),
     free: typeof free === "boolean" ? free : undefined,
     tag: asString(tag),
-    ...(searches === true ? { searches: true } : {}),
+    ...(typeof searches === "boolean" ? { searches } : {}),
   }
 }
 
@@ -396,6 +398,8 @@ function projectModelCache(model: ModelCache | undefined): ModelCache | undefine
     const map = projectStringMap(entry)
     return Object.keys(map).length ? map : undefined
   }) : undefined
+  const nativeFamilies = asStringArray(model.nativeFamilies)?.filter(Boolean)
+  const searchDisabled = asStringArray(model.searchDisabled)?.filter(Boolean)
   const searchIds = asStringArray(webSearchModelIds)?.filter(Boolean)
   return {
     ...(asString(project) !== undefined ? { project: asString(project) } : {}),
@@ -407,6 +411,8 @@ function projectModelCache(model: ModelCache | undefined): ModelCache | undefine
     ...(projectedVariants && Object.keys(projectedVariants).length ? { variantModels: projectedVariants } : {}),
     ...(asRecord(outputLimits) ? { outputLimits: Object.fromEntries(Object.entries(outputLimits ?? {}).filter(([key, value]) =>
       !auxiliaryCredentialKeys.has(normalizeMapKey(key)) && typeof value === "number" && Number.isSafeInteger(value) && value > 0)) } : {}),
+    ...(nativeFamilies ? { nativeFamilies } : {}),
+    ...(searchDisabled?.length ? { searchDisabled } : {}),
     ...(searchIds?.length ? { webSearchModelIds: [...new Set(searchIds)] } : {}),
     ...(typeof paidTierVerified === "boolean" ? { paidTierVerified } : {}),
     fetchedAt,

@@ -165,3 +165,18 @@ test("resolveVariantModel routes exact, fallback, and real base models cleanly",
   expect(resolveVariantModel(realBase, "gemini-3.1-pro", "")).toBe("gemini-3.1-pro")
   expect(resolveVariantModel(realBase, "gemini-3.1-pro", "low")).toBe("gemini-3.1-pro-low")
 })
+
+test("an authoritative catalog never infers missing Gemini members from enums alone", () => {
+  const catalog = { nativeFamilies: [], modelEnums: { "gemini-native-high": "M_HIGH" }, models: { "gemini-native": { variants: { high: {} } } } }
+  expect(resolveVariantModel(catalog, "gemini-native", "high")).toBe("gemini-native")
+  const native = { ...catalog, nativeFamilies: ["gemini-native"], variantModels: { "gemini-native": { low: "gemini-native-low" } } }
+  expect(resolveVariantModel(native, "gemini-native", "")).toBe("gemini-native")
+  expect(resolveVariantModel(native, "gemini-native-low", "high")).toBe("gemini-native-low")
+})
+
+test("AICode excludes zero-limit siblings when an explicit thinking group has a usable member", () => {
+  const entry = { ...carbon, baseModelId: "gemini-example", supportedThinkingLevels: [] }
+  const members = [{ ...entry, modelId: "gemini-example-high", outputTokenLimit: 0 }, { ...entry, modelId: "gemini-example-low" }]
+  expect(variantModelsFromAICode(members)).toEqual({ "gemini-example": { low: "gemini-example-low" } })
+  expect(catalogFromAICode(members, {})["gemini-example-high"]).toBeDefined()
+})

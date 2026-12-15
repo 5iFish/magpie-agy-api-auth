@@ -1,4 +1,4 @@
-import type { StoredCatalogModel } from "../storage/state"
+import type { ModelCache, StoredCatalogModel } from "../storage/state"
 import type { AICodeModel, CCPARaw } from "./discovery"
 
 export interface CatalogModel extends StoredCatalogModel {
@@ -8,9 +8,10 @@ export interface CatalogModel extends StoredCatalogModel {
 const thinkingOrder = ["minimal", "low", "medium", "high", "xhigh", "max"] as const
 const thinkingLevels = new Set<string>(thinkingOrder)
 const defaultVariantPriority = ["medium", "high", "low", "minimal", "xhigh", "max"] as const
+const geminiPriority = ["high", "medium", "xhigh", "low", "max", "minimal", "tiered"]
 const modalities = new Set(["text", "image", "audio", "video", "document"])
 const imageModels = new Set([
-  "gemini-2.5-flash-image", "gemini-3-pro-image", "gemini-3-pro-image-preview",
+  "gemini-nano-banana-3", "gemini-2.5-flash-image", "gemini-3-pro-image", "gemini-3-pro-image-preview",
   "gemini-3.1-flash-image", "gemini-3.1-flash-image-preview",
 ])
 
@@ -19,6 +20,15 @@ export function supportsNativeWebSearch(id: string, outputModalities: readonly s
   if (!key || !key.includes("gemini")) return false
   if (imageModels.has(key) || /(?:^|-)image(?:-|$)|^imagen(?:-|$)|nano-banana/i.test(key)) return false
   return !outputModalities.some((modality) => normalizeModality(modality) === "image")
+}
+
+export function searchDisabled(catalog: ModelCache | undefined, id: string) {
+  if (!catalog) return false
+  if (catalog.searchDisabled?.includes(id) || catalog.models[id]?.searches === false) return true
+  const split = splitThinkingSuffix(id)
+  if (!split || catalog.variantModels?.[split.base]?.[split.level] !== id) return false
+  return catalog.searchDisabled?.includes(split.base) ||
+    (catalog.models[split.base]?.searches === false && !catalog.searchDisabled?.length)
 }
 
 export function normalizeModelID(id: string): string {
@@ -47,8 +57,9 @@ export function normalizeThinkingLevel(level: string): string {
 }
 
 function splitThinkingSuffix(id: string): { base: string; level: string } | undefined {
-  const match = /^(.*)-(minimal|low|medium|high|xhigh|extra_high|extra-high|max)$/.exec(id)
-  if (!match || !match[1]) return undefined
+  if (/^gemini-.+-tiered$/.test(id)) return { base: id.slice(0, -7), level: "tiered" }
+  const match = /^(.*?)-(minimal|low|medium|high|xhigh|extra_high|extra-high|max)$/.exec(id)
+  if (!match || !match[1] || match[1].endsWith("-tiered") || match[1] === "gemini") return undefined
   const level = normalizeThinkingLevel(match[2])
   return level ? { base: match[1], level } : undefined
 }
@@ -105,12 +116,12 @@ function toModel(
   const output = modelModalities(capabilities.output)
   if (!capabilities.output.length && imageModels.has(id)) output.push("image")
   const cleanedFormer = former?.filter((entry) => entry && entry !== id)
-  const searches = explicitSearch === true || supportsNativeWebSearch(id, output)
+  const searches = explicitSearch ?? supportsNativeWebSearch(id, output)
   return {
     id, name: name || id, npm: "@ai-sdk/google", reasoning: reasoning || Object.keys(variants).length > 0, limit,
     modalities: { input: modelModalities(capabilities.input), output }, variants,
     ...(cleanedFormer?.length ? { former: [...new Set(cleanedFormer)] } : {}),
-    ...(searches ? { searches: true } : {}),
+    ...(searches || explicitSearch === false ? { searches } : {}),
   }
 }
 
@@ -136,21 +147,58 @@ function addModel(catalog: Map<string, CatalogDraft>, model: CatalogModel, prima
       } : details.modalities,
       reasoning: details.reasoning || backup.reasoning, variants: sortVariants({ ...details.variants, ...backup.variants }),
       ...(mergedFormer.length ? { former: mergedFormer } : {}),
-      ...(details.searches || backup.searches ? { searches: true } : {}),
+      ...(details.searches === undefined && backup.searches === true ? { searches: true } : {}),
     },
   })
 }
 
-function aicodeVariantGroups(models: AICodeModel[]): Map<string, { id: string; level: string }> {
+type Aliases = { reservedAliases?: string[]; reroutes?: Record<string, string> }
+
+function finishCatalog(catalog: Map<string, CatalogDraft>, { reroutes = {} }: Aliases) {
+  const byID = new Map<string, CatalogModel>()
+  for (const { model } of catalog.values()) {
+    byID.set(model.id, model)
+    for (const id of model.former ?? []) byID.set(id, model)
+  }
+  for (const alias of Object.keys(reroutes)) {
+    if (byID.has(alias)) continue
+    const model = byID.get(resolveReroute({ reroutes }, alias))
+    if (model) (model.former ??= []).push(alias)
+  }
+  return Object.fromEntries(Array.from(catalog, ([id, { model }]) => [id, model]))
+}
+
+function priority(id: string) {
+  const split = splitThinkingSuffix(id)
+  return split && id.startsWith("gemini-") ? geminiPriority.indexOf(split.level) : -1
+}
+
+function aicodeVariantGroups(models: AICodeModel[], aliases: Aliases): Map<string, { id: string; level: string }> {
   const blocked = new Set(models.filter((model) => model.disabled || model.unavailable).map(aicodeModelID))
   blocked.delete("")
+  for (const id of aliases.reservedAliases ?? Object.keys(aliases.reroutes ?? {})) blocked.add(id)
   const enabled = enabledAICodeModels(models)
   const enabledIDs = new Set(enabled.map(aicodeModelID))
+  // Only explicit AICode groups with usable limits constrain their family.
+  const limited = new Set(enabled.filter((m) => (m.outputTokenLimit || m.generationConfig?.maxOutputTokens || 0) > 0).map(aicodeModelID))
+  const declared = new Set<string>()
+  for (const model of enabled) {
+    const id = aicodeModelID(model)
+    const split = splitThinkingSuffix(id)
+    if (split && split.base === normalizeModelID(model.baseModelId) && limited.has(id)) declared.add(id)
+    for (const raw of model.supportedThinkingLevels) {
+      const member = `${id}-${normalizeThinkingLevel(raw)}`
+      if (limited.has(member)) declared.add(member)
+    }
+  }
+  const constrained = new Set([...declared].map((id) => splitThinkingSuffix(id)?.base))
   const groups = new Map<string, { id: string; level: string }>()
   const siblingsByBase = new Map<string, Map<string, string>>()
 
   for (const model of enabled) {
     const upstreamID = aicodeModelID(model)
+    const split = splitThinkingSuffix(upstreamID)
+    if (split && split.base.startsWith("gemini-") && constrained.has(split.base) && !declared.has(upstreamID)) continue
     const base = normalizeModelID(model.baseModelId)
     const suffix = base && upstreamID.startsWith(`${base}-`) ? upstreamID.slice(base.length + 1) : ""
     const explicitLevel = normalizeThinkingLevel(suffix)
@@ -158,7 +206,6 @@ function aicodeVariantGroups(models: AICodeModel[]): Map<string, { id: string; l
       groups.set(upstreamID, { id: base, level: explicitLevel })
       continue
     }
-    const split = splitThinkingSuffix(upstreamID)
     if (!split || blocked.has(split.base)) continue
     const siblings = siblingsByBase.get(split.base) ?? new Map<string, string>()
     if (!siblings.has(split.level)) siblings.set(split.level, upstreamID)
@@ -166,7 +213,7 @@ function aicodeVariantGroups(models: AICodeModel[]): Map<string, { id: string; l
   }
 
   for (const [base, siblings] of siblingsByBase) {
-    if (!enabledIDs.has(base) && siblings.size < 2) continue
+    if (!base.startsWith("gemini-") && !enabledIDs.has(base) && siblings.size < 2) continue
     for (const [level, memberID] of siblings) {
       if (!groups.has(memberID)) groups.set(memberID, { id: base, level })
     }
@@ -174,15 +221,19 @@ function aicodeVariantGroups(models: AICodeModel[]): Map<string, { id: string; l
   return groups
 }
 
-export function catalogFromAICode(models: AICodeModel[], _experiences: Record<string, string>): Record<string, CatalogModel> {
-  const groups = aicodeVariantGroups(models)
+export function catalogFromAICode(models: AICodeModel[], _experiences: Record<string, string>, aliases: Aliases = {}): Record<string, CatalogModel> {
+  const groups = aicodeVariantGroups(models, aliases)
   const catalog = new Map<string, CatalogDraft>()
-  for (const model of enabledAICodeModels(models)) {
+  const enabled = enabledAICodeModels(models)
+  const disabledSearch = new Set(enabled.filter((m) => m.searches === false).map(aicodeModelID))
+  for (const model of enabled.sort((a, b) => priority(aicodeModelID(a)) - priority(aicodeModelID(b)))) {
     const upstreamID = aicodeModelID(model)
     const group = groups.get(upstreamID)
     const id = group?.id ?? upstreamID
     const level = group?.level ?? ""
     const displayName = group ? (stripThinkingLabel(model.displayName, level) || id) : (model.displayName || id)
+    const levels = group && id.startsWith("gemini-") && level !== "tiered" ? [level] :
+      [level, ...model.supportedThinkingLevels, model.generationConfig?.thinkingLevel ?? ""]
     const featureModalities = (direction: string) => model.supportedFeatures.map((feature) => feature.toUpperCase())
       .filter((feature) => feature.endsWith(direction)).map((feature) => feature.slice(0, -direction.length))
     addModel(catalog, toModel(id, displayName, {
@@ -190,18 +241,19 @@ export function catalogFromAICode(models: AICodeModel[], _experiences: Record<st
     }, {
       input: [...model.modalitiesInput, ...featureModalities("_INPUT")],
       output: [...model.modalitiesOutput, ...featureModalities("_OUTPUT")],
-    }, [level, ...model.supportedThinkingLevels, model.generationConfig?.thinkingLevel ?? ""],
+    }, levels,
     model.supportsAdaptiveThinking || model.supportedFeatures.some((feature) => /^THINKING(?:_LEVEL)?$/i.test(feature)),
     group ? [upstreamID] : undefined,
-    model.supportedFeatures.some((feature) => /^SEARCH_AS_A_TOOL$/i.test(feature))),
+    disabledSearch.has(id) || disabledSearch.has(upstreamID) ? false :
+      model.searches ?? (model.supportedFeatures.some((feature) => /^SEARCH_AS_A_TOOL$/i.test(feature)) || undefined)),
     upstreamID === id)
   }
-  return Object.fromEntries(Array.from(catalog, ([id, { model }]) => [id, model]))
+  return finishCatalog(catalog, aliases)
 }
 
-export function variantModelsFromAICode(models: AICodeModel[]): Record<string, Record<string, string>> {
+export function variantModelsFromAICode(models: AICodeModel[], aliases: Aliases = {}): Record<string, Record<string, string>> {
   const grouped = new Map<string, Record<string, string>>()
-  for (const [upstreamID, { id: base, level }] of aicodeVariantGroups(models)) {
+  for (const [upstreamID, { id: base, level }] of aicodeVariantGroups(models, aliases)) {
     const table = grouped.get(base) ?? {}
     if (!table[level]) table[level] = upstreamID
     grouped.set(base, table)
@@ -215,14 +267,15 @@ function ccpaVariantGroups(raw: CCPARaw): {
 } {
   const entries = new Map(Object.entries(raw.entries).map(([id, entry]) => [normalizeModelID(id), entry]))
   const groups = new Map<string, { id: string; level: string }>()
+  const reserved = new Set(raw.reservedAliases ?? Object.keys(raw.reroutes ?? {}))
   for (const [key, levels] of Object.entries(raw.thinkingGroups ?? {})) {
     const id = normalizeModelID(key)
-    if (!id || entries.get(id)?.unavailable) continue
+    if (!id || reserved.has(id) || entries.get(id)?.unavailable) continue
     for (const suffix of levels) {
       const level = normalizeThinkingLevel(suffix)
       const memberID = `${id}-${level}`
       const member = entries.get(memberID)
-      if (level && member && !member.unavailable) groups.set(memberID, { id, level })
+      if (level && member && !member.unavailable && member.outputTokenLimit > 0) groups.set(memberID, { id, level })
     }
   }
 
@@ -230,7 +283,8 @@ function ccpaVariantGroups(raw: CCPARaw): {
   for (const [upstreamID, entry] of entries) {
     if (!upstreamID || entry.unavailable || groups.has(upstreamID)) continue
     const split = splitThinkingSuffix(upstreamID)
-    if (!split || entries.get(split.base)?.unavailable) continue
+    if (!split || reserved.has(split.base) || entries.get(split.base)?.unavailable ||
+      Object.hasOwn(raw.thinkingGroups ?? {}, split.base)) continue
     const siblings = siblingsByBase.get(split.base) ?? new Map<string, string>()
     if (!siblings.has(split.level)) siblings.set(split.level, upstreamID)
     siblingsByBase.set(split.base, siblings)
@@ -239,7 +293,7 @@ function ccpaVariantGroups(raw: CCPARaw): {
   for (const [base, siblings] of siblingsByBase) {
     const baseEntry = entries.get(base)
     const hasBase = !!baseEntry && !baseEntry.unavailable
-    if (!hasBase && siblings.size < 2) continue
+    if (!base.startsWith("gemini-") && !hasBase && siblings.size < 2) continue
     for (const [level, memberID] of siblings) {
       if (!groups.has(memberID)) groups.set(memberID, { id: base, level })
     }
@@ -251,17 +305,21 @@ export function catalogFromCCPA(raw: CCPARaw): Record<string, CatalogModel> {
   const { entries, groups } = ccpaVariantGroups(raw)
   const webSearchIds = new Set(raw.webSearchModelIds.map(normalizeModelID).filter(Boolean))
   const catalog = new Map<string, CatalogDraft>()
-  for (const [upstreamID, entry] of entries) {
+  for (const [upstreamID, entry] of [...entries].sort(([a], [b]) => priority(a) - priority(b))) {
     if (!upstreamID || entry.unavailable) continue
     const group = groups.get(upstreamID)
     const id = group?.id ?? upstreamID
     const displayName = group ? (stripThinkingLabel(entry.displayName, group.level) || id) : (entry.displayName || id)
+    const levels = group && id.startsWith("gemini-") && group.level !== "tiered" ? [group.level] :
+      [...entry.thinkingLevels, group?.level ?? ""]
     addModel(catalog, toModel(id, displayName, { context: entry.inputTokenLimit, output: entry.outputTokenLimit }, {
       input: entry.inputModalities, output: entry.outputModalities,
-    }, [...entry.thinkingLevels, group?.level ?? ""], entry.supportsAdaptiveThinking,
-    group ? [upstreamID] : undefined, webSearchIds.has(upstreamID) || webSearchIds.has(id)), !group)
+    }, levels, entry.supportsAdaptiveThinking,
+    group ? [upstreamID] : undefined,
+    entry.searches === false || entries.get(id)?.searches === false ? false :
+      entry.searches ?? (webSearchIds.has(upstreamID) || webSearchIds.has(id) || undefined)), !group)
   }
-  return Object.fromEntries(Array.from(catalog, ([id, { model }]) => [id, model]))
+  return finishCatalog(catalog, raw)
 }
 
 export function variantModelsFromCCPA(raw: CCPARaw): Record<string, Record<string, string>> {
@@ -303,6 +361,7 @@ function pickFallbackVariant(variants: Record<string, string>, requestedLevel: s
 
 export function resolveVariantModel(
   catalog: {
+    nativeFamilies?: string[]
     variantModels?: Record<string, Record<string, string>>
     modelEnums?: Record<string, string>
     experiences?: Record<string, string>
@@ -315,6 +374,15 @@ export function resolveVariantModel(
   if (!catalog) return model
   const level = normalizeThinkingLevel(effort)
   const variants = catalog.variantModels?.[model]
+  if (variants && model.startsWith("gemini-")) {
+    if (level && variants[level]) return variants[level]
+    if (catalog.nativeFamilies?.includes(model) || Object.hasOwn(catalog.modelEnums ?? {}, model) ||
+      Object.hasOwn(catalog.outputLimits ?? {}, model)) return model
+    for (const suffix of geminiPriority) if (variants[suffix]) return variants[suffix]
+    return model
+  }
+  // Older caches had no nativeFamilies marker. Only they need the enum heuristic.
+  if (model.startsWith("gemini-") && catalog.nativeFamilies !== undefined) return model
   if (level) {
     const explicit = variants?.[level]
     if (explicit) return explicit

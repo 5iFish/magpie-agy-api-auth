@@ -1019,3 +1019,17 @@ test("a sole aborted scoped waiter cancels live fetch and does not poison the ne
   expect(requests).toHaveLength(2)
   expect(await readdir(directory)).toEqual([])
 })
+
+test("transient broad refresh failure clears the shared flight and recovers only on demand", async () => {
+  const login = fixture()
+  reply = () => new Response("unavailable", { status: 503 })
+  const attempts = await Promise.allSettled([login.broad(), login.broad()])
+  expect(attempts.map((attempt) => attempt.status)).toEqual(["rejected", "rejected"])
+  expect(requests).toHaveLength(1)
+  expect(login.saved).toHaveLength(0)
+  reply = () => token("recovered")
+  expect(await login.broad()).toBe("recovered")
+  expect(await login.broad()).toBe("recovered")
+  expect(login.saved).toHaveLength(1)
+  expect(requests).toHaveLength(2)
+})
