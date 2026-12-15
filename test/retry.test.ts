@@ -2,6 +2,7 @@ import { afterEach, beforeEach, expect, spyOn, test } from "bun:test"
 import { AsyncLocalStorage } from "node:async_hooks"
 import * as files from "node:fs/promises"
 import { AICODE_SCOPE, CCPA_API_VERSION, CREDITS_FRESH_MS } from "../src/constants"
+import { userAgentOf } from "../src/deps"
 import { seedModels } from "../src/models/seed"
 import { createPlugin } from "../src/plugin"
 import * as creditEligibility from "../src/quota/credits"
@@ -653,7 +654,7 @@ test("a fresh verified balance enables one explicitly opted-in paid resend and s
   expect(quotas).toHaveLength(0)
   expect(generations.map(paid)).toEqual([undefined, ["GOOGLE_ONE_AI"]])
   expect(generations.map(({ auth, agent, path }) => [auth, agent, path])).toEqual(Array(2).fill([
-    "Bearer dummy-scoped-1", "quota-test", scopedGenerate,
+    "Bearer dummy-scoped-1", userAgentOf(), scopedGenerate,
   ]))
 })
 
@@ -782,7 +783,7 @@ test("one probe verifies previously unknown Credits and cannot erase local inven
   infer = () => generations.length === 1 ? failure("QUOTA_EXHAUSTED") : Response.json(reply)
   expect((await request(await load())).status).toBe(200)
   expect(fixture.hits).toEqual(["/token", scopedGenerate, quotaPath, scopedGenerate])
-  expect(quotas[0]).toMatchObject({ method: "GET", auth: "Bearer dummy-scoped-1", agent: "quota-test" })
+  expect(quotas[0]).toMatchObject({ method: "GET", auth: "Bearer dummy-scoped-1", agent: userAgentOf() })
   expect(generations.map(paid)).toEqual([undefined, ["GOOGLE_ONE_AI"]])
   expect((await state()).quota).toMatchObject({ creditAmount: 1200, creditsCheckedAt: start,
     resets: [expect.objectContaining({ resetId: "local-card" })], windows: [expect.objectContaining({ used: 100 })] })

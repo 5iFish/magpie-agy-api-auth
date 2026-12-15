@@ -138,7 +138,7 @@ export async function requestToken(deps: Deps, grant: TokenGrant, signal?: Abort
   }
   const started = deps.now()
   const data = await requestJSON(deps, "Token endpoint", deps.tokenURL, {
-    method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" }, body: form.toString(),
+    method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded", ...(grant.type === "refresh_token" && grant.scope ? { "User-Agent": deps.userAgent } : {}) }, body: form.toString(),
   }, signal)
   const access = asText(data.access_token)
   const refresh = asText(data.refresh_token) || (grant.type === "refresh_token" ? grant.refreshToken : "")

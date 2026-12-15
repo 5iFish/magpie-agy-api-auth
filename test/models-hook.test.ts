@@ -118,7 +118,7 @@ beforeEach(async () => {
     },
     now: () => now, oauthClientId: "fixture-client", oauthClientSecret: "", tokenURL: new URL("token", server.url).href,
     authURL: server.url.href, userInfoURL: server.url.href, ccpaBase: server.url.origin, ccpaProdBase: server.url.origin,
-    aicodeBase: server.url.origin, userAgent: userAgentOf("hook-fixture"), stateDir: directory,
+    aicodeBase: server.url.origin, userAgent: userAgentOf(), stateDir: directory,
   }
 })
 

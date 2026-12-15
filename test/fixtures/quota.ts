@@ -102,7 +102,7 @@ export async function quotaFixture(overrides: { useAICode?: boolean } = {}) {
     },
     now: () => now, oauthClientId: "dummy-client", oauthClientSecret: "", tokenURL: new URL("token", server.url).href,
     authURL: server.url.href, userInfoURL: server.url.href, ccpaBase: server.url.origin, ccpaProdBase: server.url.origin,
-    aicodeBase: server.url.href, userAgent: userAgentOf("quota-test"), stateDir: directory,
+    aicodeBase: server.url.href, userAgent: userAgentOf(), stateDir: directory,
     useAICode: overrides.useAICode ?? true,
   }
   const getAuth = async () => structuredClone(current)

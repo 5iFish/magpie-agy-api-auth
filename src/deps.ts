@@ -7,7 +7,6 @@ import {
   DEFAULT_UA_CL,
   DEFAULT_UA_VERSION,
   OAUTH_CLIENT_ID,
-  PACKAGE_VERSION,
   OAUTH_CLIENT_SECRET,
   STATE_DIR,
   TOKEN_ENDPOINT,
@@ -34,7 +33,7 @@ export interface Deps {
   useAICode?: boolean
 }
 
-const defaultUserAgent = `magpie-agy-api-auth/${PACKAGE_VERSION} (compatible with Antigravity Hub ${DEFAULT_UA_VERSION}; cl=${DEFAULT_UA_CL})`
+const defaultUserAgent = `antigravity/hub/${DEFAULT_UA_VERSION} (aidev_client; os_type=darwin; arch=arm64; cl=${DEFAULT_UA_CL})`
 
 export function userAgentOf(override?: string): string {
   const custom = override?.trim()

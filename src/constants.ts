@@ -1,7 +1,6 @@
 export const PROVIDER_ID = "agy-cpa"
 export const PROVIDER_NAME = "Antigravity (Code Assist API)"
 export const PACKAGE_NAME = "magpie-agy-api-auth"
-export const PACKAGE_VERSION = "0.1.8"
 export const STATE_DIR = "agy-cpa-state"
 
 export const AICODE_SCOPE = "https://www.googleapis.com/auth/aicode"

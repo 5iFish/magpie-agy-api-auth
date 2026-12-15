@@ -5,7 +5,6 @@ import path from "path";
 // src/constants.ts
 var PROVIDER_ID = "agy-cpa";
 var PROVIDER_NAME = "Antigravity (Code Assist API)";
-var PACKAGE_VERSION = "0.1.8";
 var STATE_DIR = "agy-cpa-state";
 var AICODE_SCOPE = "https://www.googleapis.com/auth/aicode";
 var SCOPES = [
@@ -44,7 +43,7 @@ var SIGNATURE_CACHE_MAX = 512;
 var SIGNATURE_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 
 // src/deps.ts
-var defaultUserAgent = `magpie-agy-api-auth/${PACKAGE_VERSION} (compatible with Antigravity Hub ${DEFAULT_UA_VERSION}; cl=${DEFAULT_UA_CL})`;
+var defaultUserAgent = `antigravity/hub/${DEFAULT_UA_VERSION} (aidev_client; os_type=darwin; arch=arm64; cl=${DEFAULT_UA_CL})`;
 function userAgentOf(override) {
   const custom = override?.trim();
   return custom && !/[\x00-\x1f\x7f]/.test(custom) ? custom : defaultUserAgent;
@@ -1092,7 +1091,7 @@ async function requestToken(deps, grant, signal) {
   const started = deps.now();
   const data = await requestJSON(deps, "Token endpoint", deps.tokenURL, {
     method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    headers: { "Content-Type": "application/x-www-form-urlencoded", ...grant.type === "refresh_token" && grant.scope ? { "User-Agent": deps.userAgent } : {} },
     body: form.toString()
   }, signal);
   const access = asText2(data.access_token);

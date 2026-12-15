@@ -4,7 +4,7 @@ import { CCPA_API_VERSION } from "../src/constants"
 
 test("the real loader emits CPA model IDs, a verified entitlement and countTokens on CCPA", async () => {
   const capture = await captureUpstreamRequests()
-  const ccpa = capture.requests.find((r) => r.scenario === "default-ccpa-generation")!
+  const ccpa = capture.requests.find((r) => r.scenario === "default-ccpa-generation" && r.path.endsWith(":generateContent"))!
   expect(ccpa.path).toBe(`/${CCPA_API_VERSION}:generateContent`)
   const broad = ccpa.body as any
   expect(broad.model).toBe("claude-fixture")
@@ -26,8 +26,15 @@ test("the real loader emits CPA model IDs, a verified entitlement and countToken
   expect(count).toHaveLength(1)
   expect(count[0].path).toBe(`/${CCPA_API_VERSION}:countTokens`)
   expect((count[0].body as any).request.model).toBe("models/claude-fixture")
-  const pluginUA = "magpie-agy-api-auth/0.1.8 (compatible with Antigravity Hub 2.40.0; cl=1042482837)"
+  const pluginUA = "antigravity/hub/2.40.0 (aidev_client; os_type=darwin; arch=arm64; cl=1042482837)"
+  expect(capture.requests.find((r) => r.path === "/token")?.headers["user-agent"]).toBe(`Bun/${Bun.version}`)
   for (const request of capture.requests) {
+    if (request.path === "/token") {
+      expect(request.headers["user-agent"]).toBe((request.body as any).scope ? pluginUA : `Bun/${Bun.version}`)
+    }
+    if (request.path.includes("/v1internal") || request.path.includes("/v1alpha")) {
+      expect(request.headers["user-agent"]).toBe(pluginUA)
+    }
     if (request.path.includes(":generateContent") || request.path.includes(":countTokens")) {
       expect(request.method).toBe("POST")
       expect(request.headers["content-type"]).toBe("application/json")

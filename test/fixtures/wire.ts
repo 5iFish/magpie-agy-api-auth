@@ -8,7 +8,7 @@ import { accountId, provider, quotaFixture, start } from "./quota"
 export async function captureUpstreamRequests() {
   const fixture = await quotaFixture({ useAICode: false })
   fixture.deps.userAgent = userAgentOf()
-  fixture.setAuth({ metadata: { paidTier: "g1-pro-tier" } })
+  fixture.setAuth({ expires: 0, metadata: { paidTier: "g1-pro-tier" } })
   let scenario = ""
   const requests: { scenario: string; method: string; path: string; headers: Record<string, string>; body: unknown }[] = []
   fixture.handle(async (request, path) => {
