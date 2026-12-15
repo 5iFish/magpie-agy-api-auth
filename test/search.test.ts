@@ -195,3 +195,14 @@ test("search.google refuses stopped accounts without networking and records TOS 
   await expect(plugin.search.google.execute({ query: "test again" }, { getAuth })).rejects.toMatchObject({ status: 403 })
   expect(hits).toEqual([])
 })
+
+test("a veto on the default Gemini variant survives aliases, explicit advertisements and fallback", () => {
+  const cache = {
+    source: "ccpa" as const, fetchedAt: now, userTier: "", reroutes: { "gemini-old": "gemini-family-high" }, experiences: {}, modelEnums: {},
+    models: { "gemini-family": { ...seedModels()["gemini-4-carbon"], id: "gemini-family", searches: false } },
+    variantModels: { "gemini-family": { high: "gemini-family-high", low: "gemini-family-low" } },
+    webSearchModelIds: ["gemini-old", "gemini-family-high"], searchDisabled: ["gemini-family-high"],
+  }
+  expect(pickSearchModel(cache).model).toBe("gemini-family-low")
+  expect(() => pickSearchModel({ ...cache, searchDisabled: ["gemini-family"] })).toThrow(SearchRefusalError)
+})

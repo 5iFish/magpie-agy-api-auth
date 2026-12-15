@@ -78,3 +78,13 @@ bun --no-env-file test
 ```
 
 测试使用合成凭据、注入的请求函数或 loopback 服务，不会登录真实 Google 账号，也不会消耗真实额度。
+
+## CLIProxyAPI v8.1.27 适配记录
+
+以 CLIProxyAPI `v8.1.18`（`4b6f627dd4bd86c76248fd5f3e1fbbc01545bdc2`）为基线，对照 `v8.1.27`（`466d4c96b57575601b078317a09e5ee12a142f54`）。适配范围为 Magpie 的 Google SDK 插件接口。
+
+- Claude 历史工具调用和结果按轮次配对，只补缺失的 ID，保留已有非空字符串。生成、流式和计数共用同一套规则。
+- 手动刷新后，Gemini 家族可从账号目录中的可用变体生成。请求中的 `thinkingLevel` 优先于宿主档位。合成家族缺少匹配档位时，依次选择 `high`、`medium`、`xhigh`、`low`、`max`、`minimal`、`tiered`。旧 ID 和有效别名通过 `former` 保留。目录中明确禁用的搜索能力在刷新、缓存和请求中均受约束。
+- 处理 Gemini `generationConfig.imageConfig`、图片 MIME 类型和 SSE 错误帧。已开始的流保留原 HTTP 状态，错误码在事件内传递。默认请求标识声明插件名称及 Hub 2.40.0 兼容信息（CL `1042482837`）。
+
+授权沿用 Magpie 的账号锁和按需刷新。未引入代理服务器的后台调度、账号切换、跨账号签名复用或 OpenAI 图片接口。离线回归仅验证模拟响应及本地宿主契约，不代表真实服务已接受请求或账号具备相关权限。可将 `MAGPIE_SRC` 设为本地 Magpie 源码根目录，运行上述测试时一并加载其 `internal/plugin/host.js`。

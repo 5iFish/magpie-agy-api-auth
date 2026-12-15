@@ -23,11 +23,13 @@ export interface AICodeModel {
   modalitiesOutput: string[]
   disabled: boolean
   unavailable: boolean
+  searches?: boolean
   supportsAdaptiveThinking: boolean
   generationConfig: { maxOutputTokens: number; thinkingLevel: string; thinkingBudget: number | null; includeThoughts: boolean | null } | null
 }
 
 interface Aliases {
+  reservedAliases?: string[]
   reroutes?: Record<string, string>
   deprecatedEnums?: Record<string, string>
 }
@@ -46,6 +48,8 @@ export interface Discovered {
   reroutes: Record<string, string>
   userTier: string
   experiences: Record<string, string>
+  nativeFamilies?: string[]
+  searchDisabled?: string[]
   variantModels?: Record<string, Record<string, string>>
   outputLimits?: Record<string, number>
   webSearchModelIds?: string[]
@@ -59,6 +63,7 @@ export interface CCPAEntry {
   inputTokenLimit: number
   outputTokenLimit: number
   thinkingLevels: string[]
+  searches?: boolean
   supportsAdaptiveThinking: boolean
   unavailable: boolean
   enumName: string
@@ -174,7 +179,7 @@ async function requestCatalog(
   }
   const record = asRecord(parsed)
   if (!record) throw invalidResponse(service)
-  if (record.error != null) throw new CatalogRequestError(`${service} returned an upstream error.`)
+  if (record.error != null || asRecord(record.response)?.error != null) throw new CatalogRequestError(`${service} returned an upstream error.`)
   return record
 }
 
@@ -246,12 +251,18 @@ export async function fetchAICodeLicenses(deps: Deps, token: string, quotaProjec
   return { userTier: tiers.find(Boolean) || asText(field(data, "userTier")) }
 }
 
+function searchCapability(data: JSONRecord) {
+  const value = field(data, "supportsWebSearch") ?? data.searches
+  return typeof value === "boolean" ? { searches: value } : {}
+}
+
 function parseAICodeModel(data: JSONRecord): AICodeModel {
   const name = asText(data.name) || asText(field(data, "modelName"))
   const generation = asRecord(field(data, "generationConfig"))
   const thinking = asRecord(field(generation, "thinkingConfig")) ?? generation
   const includeThoughts = field(thinking, "includeThoughts")
   return {
+    ...searchCapability(data),
     modelId: normalizeModelID(asText(field(data, "modelId")) || name), name,
     displayName: asText(field(data, "displayName")), baseModelId: asText(field(data, "baseModelId")),
     clientModelEnumName: asText(field(data, "clientModelEnumName")),
@@ -271,11 +282,13 @@ function parseAICodeModel(data: JSONRecord): AICodeModel {
 
 function parseAliases(data: JSONRecord, blocked: Set<string>): Aliases {
   const reroutes = new Map<string, string>()
+  const reserved = new Set<string>()
   const deprecatedEnums = new Map<string, string>()
   const add = (key: string, target: string, modelEnum = "") => {
     const alias = normalizeModelID(key)
     const id = normalizeModelID(target)
-    if (!alias || !id || alias === id || blocked.has(alias) || blocked.has(id)) return
+    if (!alias || !id || alias === id || blocked.has(alias)) return
+    if (blocked.has(id)) { reserved.add(alias); return }
     reroutes.set(alias, id)
     if (modelEnum) deprecatedEnums.set(alias, modelEnum)
   }
@@ -285,6 +298,7 @@ function parseAliases(data: JSONRecord, blocked: Set<string>): Aliases {
     add(alias, asText(field(entry, "newModelId")), asText(field(entry, "newModelEnum")))
   }
   return {
+    ...(reserved.size ? { reservedAliases: [...reserved, ...reroutes.keys()] } : {}),
     ...(reroutes.size ? { reroutes: Object.fromEntries(reroutes) } : {}),
     ...(deprecatedEnums.size ? { deprecatedEnums: Object.fromEntries(deprecatedEnums) } : {}),
   }
@@ -367,6 +381,7 @@ export async function fetchCCPAAvailableModels(deps: Deps, token: string, projec
     const wireLevel = field(entry, "thinkingLevel")
     const thinkingLevel = normalizeThinkingLevel(int32(wireLevel) === 100 ? "xhigh" : enumName(wireLevel, ccpaThinking))
     entries.set(id, {
+      ...searchCapability(entry),
       displayName: asText(field(entry, "displayName")), description: asText(entry.description),
       inputTokenLimit: limit(field(entry, "maxTokens") ?? field(entry, "inputTokenLimit")),
       outputTokenLimit: limit(field(entry, "maxOutputTokens") ?? field(entry, "outputTokenLimit")),
@@ -409,12 +424,22 @@ function aicodeOutputLimits(models: AICodeModel[]): Record<string, number> {
   return Object.fromEntries(limits)
 }
 
+function familyHints(variants: Record<string, Record<string, string>>, entries: [string, { searches?: boolean }][]) {
+  const nativeFamilies = entries.map(([id]) => id).filter((id) => Object.hasOwn(variants, id))
+  const searchDisabled = entries.filter(([, entry]) => entry.searches === false).map(([id]) => id)
+  return {
+    nativeFamilies,
+    ...(searchDisabled.length ? { searchDisabled } : {}),
+  }
+}
+
 export async function discoverCCPAWithAccess(deps: Deps, auth: StoredAuth, signal?: AbortSignal): Promise<Discovered> {
   await assertAccountActive(deps, auth.accountId)
   const raw = await fetchCCPAAvailableModels(deps, auth.access, authProject(auth), signal, auth.accountId)
   const variantModels = variantModelsFromCCPA(raw)
   return {
     project: quotaProjectOf(auth),
+    ...familyHints(variantModels, Object.entries(raw.entries)),
     models: catalogFromCCPA(raw), modelEnums: Object.fromEntries([
       ...Object.entries(raw.deprecatedEnums ?? {}),
       ...Object.entries(raw.entries).filter(([, entry]) => !entry.unavailable && entry.enumName).map(([id, entry]) => [id, entry.enumName]),
@@ -426,6 +451,23 @@ export async function discoverCCPAWithAccess(deps: Deps, auth: StoredAuth, signa
     paidTierVerified: paidTier(asText(auth.metadata?.paidTier)),
     outputLimits: Object.fromEntries(Object.entries(raw.entries).filter(([, entry]) => !entry.unavailable && entry.outputTokenLimit > 0)
       .map(([id, entry]) => [id, entry.outputTokenLimit])),
+  }
+}
+
+function aicodeCatalog(config: AICodeConfig, auth: StoredAuth): Discovered {
+  const modelEnums = new Map<string, string>()
+  for (const model of enabledAICodeModels(config.models)) {
+    const id = aicodeModelID(model)
+    if (model.clientModelEnumName && !modelEnums.has(id)) modelEnums.set(id, model.clientModelEnumName)
+  }
+  const variantModels = variantModelsFromAICode(config.models, config)
+  return {
+    project: quotaProjectOf(auth),
+    ...familyHints(variantModels, enabledAICodeModels(config.models).map((m) => [aicodeModelID(m), m])),
+    models: catalogFromAICode(config.models, config.experiences, config), modelEnums: { ...config.deprecatedEnums, ...Object.fromEntries(modelEnums) },
+    reroutes: config.reroutes ?? {}, experiences: config.experiences,
+    ...(Object.keys(variantModels).length ? { variantModels } : {}),
+    userTier: config.userTier, source: "aicode", paidTierVerified: config.paidTierVerified, outputLimits: aicodeOutputLimits(config.models),
   }
 }
 
@@ -441,19 +483,7 @@ export async function discoverAICodeWithSnapshot(
   }
   try {
     const config = await loadAICodeConfig(deps, scoped.token, authProject(auth), signal, undefined, accountId)
-    const modelEnums = new Map<string, string>()
-    for (const model of enabledAICodeModels(config.models)) {
-      const id = aicodeModelID(model)
-      if (model.clientModelEnumName && !modelEnums.has(id)) modelEnums.set(id, model.clientModelEnumName)
-    }
-    const variantModels = variantModelsFromAICode(config.models)
-    return {
-      project: quotaProjectOf(auth),
-      models: catalogFromAICode(config.models, config.experiences), modelEnums: { ...config.deprecatedEnums, ...Object.fromEntries(modelEnums) },
-      reroutes: config.reroutes ?? {}, experiences: config.experiences,
-      ...(Object.keys(variantModels).length ? { variantModels } : {}),
-      userTier: config.userTier, source: "aicode", paidTierVerified: config.paidTierVerified, outputLimits: aicodeOutputLimits(config.models),
-    }
+    return aicodeCatalog(config, auth)
   } catch (error) {
     requireActive(signal)
     if (error instanceof CatalogRequestError && error.routeUnavailable) return undefined
@@ -493,19 +523,7 @@ export async function discover(
       try {
         const config = await loadAICodeConfig(deps, scoped.token, authProject(observed), signal, check, accountId)
         await check()
-        const modelEnums = new Map<string, string>()
-        for (const model of enabledAICodeModels(config.models)) {
-          const id = aicodeModelID(model)
-          if (model.clientModelEnumName && !modelEnums.has(id)) modelEnums.set(id, model.clientModelEnumName)
-        }
-        const variantModels = variantModelsFromAICode(config.models)
-        return {
-          project: quotaProjectOf(observed),
-          models: catalogFromAICode(config.models, config.experiences), modelEnums: { ...config.deprecatedEnums, ...Object.fromEntries(modelEnums) },
-          reroutes: config.reroutes ?? {}, experiences: config.experiences,
-          ...(Object.keys(variantModels).length ? { variantModels } : {}),
-          userTier: config.userTier, source: "aicode", paidTierVerified: config.paidTierVerified, outputLimits: aicodeOutputLimits(config.models),
-        }
+        return aicodeCatalog(config, observed)
       } catch (error) {
         requireActive(signal)
         if (!(error instanceof CatalogRequestError && error.routeUnavailable)) throw error

@@ -395,3 +395,19 @@ test("pure googleSearch requests route as requestType web_search without agent e
     googleSearch: { includedDomains: ["go.dev"], enhancedContent: { imageSearch: { maxResultCount: 5 } } },
   }])
 })
+
+test("native image options are normalized without changing tool JSON or explicit camelCase settings", () => {
+  const image = { ...input, model: "gemini-nano-banana-3", gemini: {
+    generation_config: { response_modalities: ["TEXT", "IMAGE"], image_config: {
+      aspect_ratio: "16:9", image_size: "2k", task: "svg-layering", background: "transparent",
+      image_output_options: { mime_type: "jpg", compression_quality: 70, compressionQuality: 85 },
+    } },
+  } }
+  expect(pickRequestType(image.model, "")).toBe("image_gen")
+  for (const body of [frameAICode(image).body, frameCCPA(image).body.request]) {
+    expect(body.generationConfig).toEqual({ responseModalities: ["TEXT", "IMAGE"], imageConfig: {
+      aspectRatio: "16:9", imageSize: "2K", task: "SVG_LAYERING", background: "TRANSPARENT",
+      imageOutputOptions: { mimeType: "image/jpeg", compressionQuality: 85 },
+    } })
+  }
+})

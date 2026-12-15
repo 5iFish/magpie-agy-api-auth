@@ -27,8 +27,8 @@ var CCPA_PROD_BASE = "https://cloudcode-pa.googleapis.com";
 var CCPA_API_VERSION = "v1internal";
 var AICODE_BASE = "https://aicode.googleapis.com";
 var AICODE_API_VERSION = "v1alpha";
-var DEFAULT_UA_VERSION = "2.37.0";
-var DEFAULT_UA_CL = "1033035865";
+var DEFAULT_UA_VERSION = "2.40.0";
+var DEFAULT_UA_CL = "1042482837";
 var DEFAULT_POLL_COOLDOWN_MIN = 0;
 var MIN_POLL_COOLDOWN_MIN = 0;
 var ACTION_REFRESH_TIMEOUT_MS = 5000;
@@ -43,7 +43,7 @@ var SIGNATURE_CACHE_MAX = 512;
 var SIGNATURE_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 
 // src/deps.ts
-var defaultUserAgent = `antigravity/hub/${DEFAULT_UA_VERSION} (aidev_client; os_type=darwin; arch=arm64; cl=${DEFAULT_UA_CL})`;
+var defaultUserAgent = `magpie-agy-api-auth (compatible with Antigravity Hub ${DEFAULT_UA_VERSION}; cl=${DEFAULT_UA_CL})`;
 function userAgentOf(override) {
   const custom = override?.trim();
   return custom && !/[\x00-\x1f\x7f]/.test(custom) ? custom : defaultUserAgent;
@@ -807,7 +807,7 @@ function projectModel(entry) {
     ...former?.length ? { former } : {},
     free: typeof free === "boolean" ? free : undefined,
     tag: asString(tag),
-    ...searches === true ? { searches: true } : {}
+    ...typeof searches === "boolean" ? { searches } : {}
   };
 }
 function projectModelCache(model) {
@@ -820,6 +820,8 @@ function projectModelCache(model) {
     const map = projectStringMap(entry);
     return Object.keys(map).length ? map : undefined;
   }) : undefined;
+  const nativeFamilies = asStringArray(model.nativeFamilies)?.filter(Boolean);
+  const searchDisabled = asStringArray(model.searchDisabled)?.filter(Boolean);
   const searchIds = asStringArray(webSearchModelIds)?.filter(Boolean);
   return {
     ...asString(project) !== undefined ? { project: asString(project) } : {},
@@ -830,6 +832,8 @@ function projectModelCache(model) {
     experiences: projectStringMap(experiences),
     ...projectedVariants && Object.keys(projectedVariants).length ? { variantModels: projectedVariants } : {},
     ...asRecord2(outputLimits) ? { outputLimits: Object.fromEntries(Object.entries(outputLimits ?? {}).filter(([key, value]) => !auxiliaryCredentialKeys.has(normalizeMapKey(key)) && typeof value === "number" && Number.isSafeInteger(value) && value > 0)) } : {},
+    ...nativeFamilies ? { nativeFamilies } : {},
+    ...searchDisabled?.length ? { searchDisabled } : {},
     ...searchIds?.length ? { webSearchModelIds: [...new Set(searchIds)] } : {},
     ...typeof paidTierVerified === "boolean" ? { paidTierVerified } : {},
     fetchedAt,
@@ -1702,8 +1706,10 @@ import { isDeepStrictEqual as isDeepStrictEqual6 } from "util";
 var thinkingOrder = ["minimal", "low", "medium", "high", "xhigh", "max"];
 var thinkingLevels = new Set(thinkingOrder);
 var defaultVariantPriority = ["medium", "high", "low", "minimal", "xhigh", "max"];
+var geminiPriority = ["high", "medium", "xhigh", "low", "max", "minimal", "tiered"];
 var modalities = new Set(["text", "image", "audio", "video", "document"]);
 var imageModels = new Set([
+  "gemini-nano-banana-3",
   "gemini-2.5-flash-image",
   "gemini-3-pro-image",
   "gemini-3-pro-image-preview",
@@ -1717,6 +1723,16 @@ function supportsNativeWebSearch(id, outputModalities = []) {
   if (imageModels.has(key) || /(?:^|-)image(?:-|$)|^imagen(?:-|$)|nano-banana/i.test(key))
     return false;
   return !outputModalities.some((modality) => normalizeModality(modality) === "image");
+}
+function searchDisabled(catalog, id) {
+  if (!catalog)
+    return false;
+  if (catalog.searchDisabled?.includes(id) || catalog.models[id]?.searches === false)
+    return true;
+  const split = splitThinkingSuffix(id);
+  if (!split || catalog.variantModels?.[split.base]?.[split.level] !== id)
+    return false;
+  return catalog.searchDisabled?.includes(split.base) || catalog.models[split.base]?.searches === false && !catalog.searchDisabled?.length;
 }
 function normalizeModelID(id) {
   const normalized = id.trim().toLowerCase().replace(/^models\//, "");
@@ -1744,8 +1760,10 @@ function normalizeThinkingLevel(level) {
   return thinkingLevels.has(normalized) ? normalized : "";
 }
 function splitThinkingSuffix(id) {
-  const match = /^(.*)-(minimal|low|medium|high|xhigh|extra_high|extra-high|max)$/.exec(id);
-  if (!match || !match[1])
+  if (/^gemini-.+-tiered$/.test(id))
+    return { base: id.slice(0, -7), level: "tiered" };
+  const match = /^(.*?)-(minimal|low|medium|high|xhigh|extra_high|extra-high|max)$/.exec(id);
+  if (!match || !match[1] || match[1].endsWith("-tiered") || match[1] === "gemini")
     return;
   const level = normalizeThinkingLevel(match[2]);
   return level ? { base: match[1], level } : undefined;
@@ -1794,7 +1812,7 @@ function toModel(id, name, limit, capabilities, levels, reasoning, former, expli
   if (!capabilities.output.length && imageModels.has(id))
     output.push("image");
   const cleanedFormer = former?.filter((entry) => entry && entry !== id);
-  const searches = explicitSearch === true || supportsNativeWebSearch(id, output);
+  const searches = explicitSearch ?? supportsNativeWebSearch(id, output);
   return {
     id,
     name: name || id,
@@ -1804,7 +1822,7 @@ function toModel(id, name, limit, capabilities, levels, reasoning, former, expli
     modalities: { input: modelModalities(capabilities.input), output },
     variants,
     ...cleanedFormer?.length ? { former: [...new Set(cleanedFormer)] } : {},
-    ...searches ? { searches: true } : {}
+    ...searches || explicitSearch === false ? { searches } : {}
   };
 }
 function addModel(catalog, model, primary) {
@@ -1829,19 +1847,58 @@ function addModel(catalog, model, primary) {
       reasoning: details.reasoning || backup.reasoning,
       variants: sortVariants({ ...details.variants, ...backup.variants }),
       ...mergedFormer.length ? { former: mergedFormer } : {},
-      ...details.searches || backup.searches ? { searches: true } : {}
+      ...details.searches === undefined && backup.searches === true ? { searches: true } : {}
     }
   });
 }
-function aicodeVariantGroups(models) {
+function finishCatalog(catalog, { reroutes = {} }) {
+  const byID = new Map;
+  for (const { model } of catalog.values()) {
+    byID.set(model.id, model);
+    for (const id of model.former ?? [])
+      byID.set(id, model);
+  }
+  for (const alias of Object.keys(reroutes)) {
+    if (byID.has(alias))
+      continue;
+    const model = byID.get(resolveReroute({ reroutes }, alias));
+    if (model)
+      (model.former ??= []).push(alias);
+  }
+  return Object.fromEntries(Array.from(catalog, ([id, { model }]) => [id, model]));
+}
+function priority(id) {
+  const split = splitThinkingSuffix(id);
+  return split && id.startsWith("gemini-") ? geminiPriority.indexOf(split.level) : -1;
+}
+function aicodeVariantGroups(models, aliases) {
   const blocked = new Set(models.filter((model) => model.disabled || model.unavailable).map(aicodeModelID));
   blocked.delete("");
+  for (const id of aliases.reservedAliases ?? Object.keys(aliases.reroutes ?? {}))
+    blocked.add(id);
   const enabled = enabledAICodeModels(models);
   const enabledIDs = new Set(enabled.map(aicodeModelID));
+  const limited = new Set(enabled.filter((m) => (m.outputTokenLimit || m.generationConfig?.maxOutputTokens || 0) > 0).map(aicodeModelID));
+  const declared = new Set;
+  for (const model of enabled) {
+    const id = aicodeModelID(model);
+    const split = splitThinkingSuffix(id);
+    if (split && split.base === normalizeModelID(model.baseModelId) && limited.has(id))
+      declared.add(id);
+    for (const raw of model.supportedThinkingLevels) {
+      const member = `${id}-${normalizeThinkingLevel(raw)}`;
+      if (limited.has(member))
+        declared.add(member);
+    }
+  }
+  const constrained = new Set([...declared].map((id) => splitThinkingSuffix(id)?.base));
   const groups = new Map;
   const siblingsByBase = new Map;
   for (const model of enabled) {
     const upstreamID = aicodeModelID(model);
+    const split = splitThinkingSuffix(upstreamID);
+    if (split && split.base.startsWith("gemini-") && constrained.has(split.base) && !declared.has(upstreamID))
+      continue;
     const base = normalizeModelID(model.baseModelId);
     const suffix = base && upstreamID.startsWith(`${base}-`) ? upstreamID.slice(base.length + 1) : "";
     const explicitLevel = normalizeThinkingLevel(suffix);
@@ -1849,7 +1906,6 @@ function aicodeVariantGroups(models) {
       groups.set(upstreamID, { id: base, level: explicitLevel });
       continue;
     }
-    const split = splitThinkingSuffix(upstreamID);
     if (!split || blocked.has(split.base))
       continue;
     const siblings = siblingsByBase.get(split.base) ?? new Map;
@@ -1858,7 +1914,7 @@ function aicodeVariantGroups(models) {
     siblingsByBase.set(split.base, siblings);
   }
   for (const [base, siblings] of siblingsByBase) {
-    if (!enabledIDs.has(base) && siblings.size < 2)
+    if (!base.startsWith("gemini-") && !enabledIDs.has(base) && siblings.size < 2)
       continue;
     for (const [level, memberID] of siblings) {
       if (!groups.has(memberID))
@@ -1867,15 +1923,18 @@ function aicodeVariantGroups(models) {
   }
   return groups;
 }
-function catalogFromAICode(models, _experiences) {
-  const groups = aicodeVariantGroups(models);
+function catalogFromAICode(models, _experiences, aliases = {}) {
+  const groups = aicodeVariantGroups(models, aliases);
   const catalog = new Map;
-  for (const model of enabledAICodeModels(models)) {
+  const enabled = enabledAICodeModels(models);
+  const disabledSearch = new Set(enabled.filter((m) => m.searches === false).map(aicodeModelID));
+  for (const model of enabled.sort((a, b) => priority(aicodeModelID(a)) - priority(aicodeModelID(b)))) {
     const upstreamID = aicodeModelID(model);
     const group = groups.get(upstreamID);
     const id = group?.id ?? upstreamID;
     const level = group?.level ?? "";
     const displayName = group ? stripThinkingLabel(model.displayName, level) || id : model.displayName || id;
+    const levels = group && id.startsWith("gemini-") && level !== "tiered" ? [level] : [level, ...model.supportedThinkingLevels, model.generationConfig?.thinkingLevel ?? ""];
     const featureModalities = (direction) => model.supportedFeatures.map((feature) => feature.toUpperCase()).filter((feature) => feature.endsWith(direction)).map((feature) => feature.slice(0, -direction.length));
     addModel(catalog, toModel(id, displayName, {
       context: model.inputTokenLimit,
@@ -1883,13 +1942,13 @@ function catalogFromAICode(models, _experiences) {
     }, {
       input: [...model.modalitiesInput, ...featureModalities("_INPUT")],
       output: [...model.modalitiesOutput, ...featureModalities("_OUTPUT")]
-    }, [level, ...model.supportedThinkingLevels, model.generationConfig?.thinkingLevel ?? ""], model.supportsAdaptiveThinking || model.supportedFeatures.some((feature) => /^THINKING(?:_LEVEL)?$/i.test(feature)), group ? [upstreamID] : undefined, model.supportedFeatures.some((feature) => /^SEARCH_AS_A_TOOL$/i.test(feature))), upstreamID === id);
+    }, levels, model.supportsAdaptiveThinking || model.supportedFeatures.some((feature) => /^THINKING(?:_LEVEL)?$/i.test(feature)), group ? [upstreamID] : undefined, disabledSearch.has(id) || disabledSearch.has(upstreamID) ? false : model.searches ?? (model.supportedFeatures.some((feature) => /^SEARCH_AS_A_TOOL$/i.test(feature)) || undefined)), upstreamID === id);
   }
-  return Object.fromEntries(Array.from(catalog, ([id, { model }]) => [id, model]));
+  return finishCatalog(catalog, aliases);
 }
-function variantModelsFromAICode(models) {
+function variantModelsFromAICode(models, aliases = {}) {
   const grouped = new Map;
-  for (const [upstreamID, { id: base, level }] of aicodeVariantGroups(models)) {
+  for (const [upstreamID, { id: base, level }] of aicodeVariantGroups(models, aliases)) {
     const table = grouped.get(base) ?? {};
     if (!table[level])
       table[level] = upstreamID;
@@ -1900,15 +1959,16 @@ function variantModelsFromAICode(models) {
 function ccpaVariantGroups(raw) {
   const entries = new Map(Object.entries(raw.entries).map(([id, entry]) => [normalizeModelID(id), entry]));
   const groups = new Map;
+  const reserved = new Set(raw.reservedAliases ?? Object.keys(raw.reroutes ?? {}));
   for (const [key, levels] of Object.entries(raw.thinkingGroups ?? {})) {
     const id = normalizeModelID(key);
-    if (!id || entries.get(id)?.unavailable)
+    if (!id || reserved.has(id) || entries.get(id)?.unavailable)
       continue;
     for (const suffix of levels) {
       const level = normalizeThinkingLevel(suffix);
       const memberID = `${id}-${level}`;
       const member = entries.get(memberID);
-      if (level && member && !member.unavailable)
+      if (level && member && !member.unavailable && member.outputTokenLimit > 0)
         groups.set(memberID, { id, level });
     }
   }
@@ -1917,7 +1977,7 @@ function ccpaVariantGroups(raw) {
     if (!upstreamID || entry.unavailable || groups.has(upstreamID))
       continue;
     const split = splitThinkingSuffix(upstreamID);
-    if (!split || entries.get(split.base)?.unavailable)
+    if (!split || reserved.has(split.base) || entries.get(split.base)?.unavailable || Object.hasOwn(raw.thinkingGroups ?? {}, split.base))
       continue;
     const siblings = siblingsByBase.get(split.base) ?? new Map;
     if (!siblings.has(split.level))
@@ -1927,7 +1987,7 @@ function ccpaVariantGroups(raw) {
   for (const [base, siblings] of siblingsByBase) {
     const baseEntry = entries.get(base);
     const hasBase = !!baseEntry && !baseEntry.unavailable;
-    if (!hasBase && siblings.size < 2)
+    if (!base.startsWith("gemini-") && !hasBase && siblings.size < 2)
       continue;
     for (const [level, memberID] of siblings) {
       if (!groups.has(memberID))
@@ -1940,18 +2000,19 @@ function catalogFromCCPA(raw) {
   const { entries, groups } = ccpaVariantGroups(raw);
   const webSearchIds = new Set(raw.webSearchModelIds.map(normalizeModelID).filter(Boolean));
   const catalog = new Map;
-  for (const [upstreamID, entry] of entries) {
+  for (const [upstreamID, entry] of [...entries].sort(([a], [b]) => priority(a) - priority(b))) {
     if (!upstreamID || entry.unavailable)
       continue;
     const group = groups.get(upstreamID);
     const id = group?.id ?? upstreamID;
     const displayName = group ? stripThinkingLabel(entry.displayName, group.level) || id : entry.displayName || id;
+    const levels = group && id.startsWith("gemini-") && group.level !== "tiered" ? [group.level] : [...entry.thinkingLevels, group?.level ?? ""];
     addModel(catalog, toModel(id, displayName, { context: entry.inputTokenLimit, output: entry.outputTokenLimit }, {
       input: entry.inputModalities,
       output: entry.outputModalities
-    }, [...entry.thinkingLevels, group?.level ?? ""], entry.supportsAdaptiveThinking, group ? [upstreamID] : undefined, webSearchIds.has(upstreamID) || webSearchIds.has(id)), !group);
+    }, levels, entry.supportsAdaptiveThinking, group ? [upstreamID] : undefined, entry.searches === false || entries.get(id)?.searches === false ? false : entry.searches ?? (webSearchIds.has(upstreamID) || webSearchIds.has(id) || undefined)), !group);
   }
-  return Object.fromEntries(Array.from(catalog, ([id, { model }]) => [id, model]));
+  return finishCatalog(catalog, raw);
 }
 function variantModelsFromCCPA(raw) {
   const { groups } = ccpaVariantGroups(raw);
@@ -1998,6 +2059,18 @@ function resolveVariantModel(catalog, model, effort) {
     return model;
   const level = normalizeThinkingLevel(effort);
   const variants = catalog.variantModels?.[model];
+  if (variants && model.startsWith("gemini-")) {
+    if (level && variants[level])
+      return variants[level];
+    if (catalog.nativeFamilies?.includes(model) || Object.hasOwn(catalog.modelEnums ?? {}, model) || Object.hasOwn(catalog.outputLimits ?? {}, model))
+      return model;
+    for (const suffix of geminiPriority)
+      if (variants[suffix])
+        return variants[suffix];
+    return model;
+  }
+  if (model.startsWith("gemini-") && catalog.nativeFamilies !== undefined)
+    return model;
   if (level) {
     const explicit = variants?.[level];
     if (explicit)
@@ -2173,6 +2246,180 @@ function createAgentEnvelopeCache(now = Date.now, maxSessions = 512) {
   };
 }
 
+// src/protocol/claude-tools.ts
+function group(tools, key) {
+  const groups = new Map;
+  for (const tool of tools) {
+    const k = key(tool);
+    const list = groups.get(k);
+    if (list)
+      list.push(tool);
+    else
+      groups.set(k, [tool]);
+  }
+  return groups;
+}
+var zero = [0, 0, 0, 0, 0];
+function add(cost, call, result, sign) {
+  return [
+    cost[0] - (call.name && call.name === result.name ? sign : 0),
+    cost[1] - sign,
+    cost[2] - (call.id || result.id ? sign : 0),
+    cost[3] + sign * (call.index + result.index),
+    cost[4] - sign * call.index * result.index
+  ];
+}
+function better(a, b) {
+  if (!b)
+    return true;
+  for (let i = 0;i < a.length; i++)
+    if (a[i] !== b[i])
+      return a[i] < b[i];
+  return false;
+}
+function matchAmbiguous(calls, results, pairs) {
+  if (!calls.length || !results.length)
+    return;
+  const rows = [...group(results, (r) => r.id || r).values()];
+  const occupied = new Map;
+  const free = new Set(rows);
+  while (free.size) {
+    const distance = new Map([...free].map((row) => [row, zero]));
+    const previous = new Map;
+    const edge = new Map;
+    const queue = new Set(free);
+    let end, best = zero;
+    for (const row of queue) {
+      queue.delete(row);
+      for (const result of row)
+        for (const call of calls) {
+          const old = occupied.get(call);
+          if (old?.row === row || call.id && result.id)
+            continue;
+          const cost = add(distance.get(row), call, result, 1);
+          if (old) {
+            const next = add(cost, call, old.result, -1);
+            if (!better(next, distance.get(old.row)))
+              continue;
+            distance.set(old.row, next);
+            previous.set(old.row, call);
+            queue.add(old.row);
+          } else {
+            if (!better(cost, best))
+              continue;
+            best = cost;
+            end = call;
+          }
+          edge.set(call, { row, result });
+        }
+    }
+    if (!end)
+      break;
+    while (end) {
+      const match = edge.get(end);
+      occupied.set(end, match);
+      free.delete(match.row);
+      end = previous.get(match.row);
+    }
+  }
+  for (const [call, { result }] of occupied)
+    pairs.set(result, call);
+}
+function resolve({ calls, results }, claimed, next) {
+  if (calls.every((c) => c.id) && results.every((r) => r.id))
+    return;
+  const explicit = group(calls.filter((c) => c.id).reverse(), (c) => c.id);
+  const taken = new Set;
+  const pending = results.filter((r) => {
+    if (!r.id || !claimed.has(r.id))
+      return true;
+    const call = explicit.get(r.id)?.pop();
+    if (call)
+      taken.add(call);
+    return false;
+  });
+  const pairs = new Map;
+  const byName = group(calls.filter((c) => !taken.has(c)), (c) => c.name);
+  const byID = group(pending, (r) => r.id);
+  for (const [name, list] of group(pending, (r) => r.name)) {
+    const candidates = byName.get(name);
+    if (!name || candidates?.length !== list.length)
+      continue;
+    if (list.some((r) => r.id) || candidates.some((c) => c.id)) {
+      if (list.length !== 1 || list[0].id && (candidates[0].id || byID.get(list[0].id).length > 1))
+        continue;
+    }
+    list.forEach((result, i) => {
+      pairs.set(result, candidates[i]);
+      taken.add(candidates[i]);
+    });
+  }
+  matchAmbiguous(calls.filter((c) => !taken.has(c)), pending.filter((r) => !pairs.has(r)), pairs);
+  for (const result of pending) {
+    const call = pairs.get(result);
+    if (!call)
+      continue;
+    call.id = result.id = call.id || result.id || next();
+    claimed.add(call.id);
+  }
+  for (const tool of [...calls, ...results]) {
+    const value = asRecord3(tool.part[tool.field]);
+    if (!tool.id || value.id !== tool.id)
+      tool.part[tool.field] = { ...value, id: tool.id || next() };
+  }
+}
+function fillClaudeToolIDs(contents) {
+  if (!Array.isArray(contents))
+    return;
+  const reserved = new Set, claimed = new Set;
+  const exchanges = [];
+  let current;
+  for (const item of contents) {
+    const turn = asRecord3(item);
+    const role = String(turn?.role ?? "").trim().toLowerCase();
+    const calls = [], results = [];
+    for (const entry of Array.isArray(turn?.parts) ? turn.parts : []) {
+      const part = asRecord3(entry);
+      if (!part)
+        continue;
+      const call = (!role || role === "model" || role === "assistant") && asRecord3(part.functionCall);
+      const value = call || (!role || role === "user" || role === "function") && asRecord3(part.functionResponse);
+      if (!value)
+        continue;
+      const id = typeof value.id === "string" ? value.id : "";
+      if (id)
+        reserved.add(id);
+      if (id && call)
+        claimed.add(id);
+      const list = call ? calls : results;
+      list.push({ part, field: call ? "functionCall" : "functionResponse", name: String(value.name ?? "").trim(), id, index: 0 });
+    }
+    if (current && calls.length && !results.length && !current.results.length) {
+      for (const call of calls)
+        current.calls.push(call);
+    } else if (current && results.length && !calls.length) {
+      for (const result of results)
+        current.results.push(result);
+    } else {
+      if (calls.length || results.length)
+        exchanges.push({ calls, results });
+      current = calls.length && !results.length ? exchanges.at(-1) : undefined;
+    }
+  }
+  let sequence = 0;
+  const next = () => {
+    while (reserved.has(`call_${++sequence}`)) {}
+    return `call_${sequence}`;
+  };
+  for (const exchange of exchanges) {
+    for (const list of [exchange.calls, exchange.results])
+      list.forEach((tool, index) => {
+        tool.index = index;
+      });
+    resolve(exchange, claimed, next);
+  }
+}
+
 // src/protocol/request.ts
 import { randomUUID as randomUUID4 } from "crypto";
 var canonicalFields = ["contents", "systemInstruction", "tools", "labels", "generationConfig", "toolConfig", "safetySettings"];
@@ -2250,6 +2497,24 @@ var normalizeTool = (value) => normalizeFields(value, ["codeExecution", "urlCont
     dynamicRetrievalConfig: (value3) => normalizeFields(value3, ["dynamicThreshold"])
   })
 });
+function normalizeImageConfig(value) {
+  const image = asRecord3(normalizeFields(value, ["aspectRatio", "imageSize"], {
+    imageOutputOptions: (options2) => normalizeFields(options2, ["mimeType", "compressionQuality"])
+  }));
+  if (!image)
+    return value;
+  if (typeof image.imageSize === "string" && /^[1248]k$/i.test(image.imageSize))
+    image.imageSize = image.imageSize.toUpperCase();
+  if (typeof image.background === "string" && /^(auto|opaque|transparent)$/i.test(image.background))
+    image.background = image.background.toUpperCase();
+  if (typeof image.task === "string" && /^(upscale|svg[-_]layering)$/i.test(image.task))
+    image.task = image.task.toUpperCase().replace("-", "_");
+  const options = asRecord3(image.imageOutputOptions);
+  if (typeof options?.mimeType === "string" && /^(png|jpg|jpeg|webp|gif)$/i.test(options.mimeType)) {
+    options.mimeType = `image/${options.mimeType.toLowerCase().replace("jpg", "jpeg")}`;
+  }
+  return image;
+}
 var normalizeGenerationConfig = (value) => normalizeFields(value, [
   "maxOutputTokens",
   "topP",
@@ -2265,7 +2530,8 @@ var normalizeGenerationConfig = (value) => normalizeFields(value, [
   "mediaResolution"
 ], {
   thinkingConfig: (value2) => normalizeFields(value2, ["thinkingLevel", "thinkingBudget", "includeThoughts"]),
-  responseSchema: normalizeSchema
+  responseSchema: normalizeSchema,
+  imageConfig: normalizeImageConfig
 });
 function normalizeGeminiRequest(gemini, { countTokens, model } = {}) {
   const topFields = ["systemInstruction", "generationConfig", "toolConfig", "safetySettings", "continuationToken", "generateContentRequest"];
@@ -2370,7 +2636,7 @@ function isWebSearchRequest(gemini) {
   return hasGoogleSearch;
 }
 function pickRequestType(model, _effort, gemini) {
-  if (/(?:^|-)image(?:-|$)|^imagen(?:-|$)/i.test(model))
+  if (/(?:^|-)image(?:-|$)|^imagen(?:-|$)|^gemini-nano-banana-3$/i.test(model))
     return "image_gen";
   if (gemini && isWebSearchRequest(gemini))
     return "web_search";
@@ -2496,6 +2762,8 @@ function geminiRequest(input, mode, envelope) {
     if (chosen)
       request.generationConfig = { ...config, thinkingConfig: { thinkingLevel: chosen } };
   }
+  if (isClaudeModel(input.model))
+    fillClaudeToolIDs(request.contents);
   normalizeGeneration(request, input);
   defaultClaudeToolMode(request, input, mode);
   return orderObjectKeys(request, agentRequestOrder);
@@ -2564,13 +2832,15 @@ var reasons = [
 var responseFields = ["usageMetadata", "responseId", "modelVersion", "promptFeedback", "totalTokens", "cachedContentTokenCount"];
 var candidateFields = ["finishReason", "finishMessage", "safetyRatings", "citationMetadata", "groundingMetadata", "tokenCount"];
 var partFields = ["thoughtSignature", "functionCall", "functionResponse", "inlineData", "fileData", "executableCode", "codeExecutionResult"];
-var rpcErrors = new Set([
+var rpcNames = [
+  "",
   "CANCELLED",
   "UNKNOWN",
   "INVALID_ARGUMENT",
   "DEADLINE_EXCEEDED",
   "NOT_FOUND",
   "ALREADY_EXISTS",
+  "PERMISSION_DENIED",
   "RESOURCE_EXHAUSTED",
   "FAILED_PRECONDITION",
   "ABORTED",
@@ -2580,7 +2850,21 @@ var rpcErrors = new Set([
   "UNAVAILABLE",
   "DATA_LOSS",
   "UNAUTHENTICATED"
-]);
+];
+var rpcHTTP = [502, 499, 500, 400, 504, 404, 409, 403, 429, 400, 409, 400, 501, 500, 503, 500, 401];
+function inBandStatus(error) {
+  let rpc = 0;
+  for (const raw of [error.code, error.status_code, error.statusCode]) {
+    const code = typeof raw === "string" && /^\d+$/.test(raw.trim()) ? Number(raw) : raw;
+    if (typeof code !== "number" || !Number.isInteger(code))
+      continue;
+    if (code >= 400 && code < 600)
+      return code;
+    if (!rpc && code > 0 && code < rpcHTTP.length)
+      rpc = code;
+  }
+  return rpcHTTP[rpc || rpcNames.indexOf(asText2(error.status).toUpperCase())] ?? 502;
+}
 var errorShape = 1;
 var geminiShape = 2;
 var isGeminiPayload = (key, value) => key === "candidates" ? Array.isArray(value) : /^(?:usageMetadata|usage_metadata|promptFeedback|prompt_feedback)$/.test(key) && !!asRecord3(value);
@@ -2588,7 +2872,7 @@ function inBandError(record) {
   const { error, errors, code, status, message, details, reason } = record;
   const statusName = asText2(status).toUpperCase();
   const typedReason = record["@type"] === "type.googleapis.com/google.rpc.ErrorInfo" && !!asText2(reason);
-  return error != null || typedReason || STRICT_DENIAL_REASONS.has(asText2(reason).toUpperCase()) || (Array.isArray(errors) ? errors.length > 0 : !!asRecord3(errors)) || STRICT_DENIAL_REASONS.has(statusName) || rpcErrors.has(statusName) || [code, status].some((value) => typeof value === "number" && Number.isInteger(value) && (value >= 400 && value < 600 || value >= 1 && value <= 16 && (!!asText2(message) || Array.isArray(details))));
+  return !!asRecord3(error) || !!asText2(error) || typedReason || STRICT_DENIAL_REASONS.has(asText2(reason).toUpperCase()) || (Array.isArray(errors) ? errors.length > 0 : !!asRecord3(errors)) || STRICT_DENIAL_REASONS.has(statusName) || rpcNames.indexOf(statusName) > 0 || [code, status].some((value) => typeof value === "number" && Number.isInteger(value) && (value >= 400 && value < 600 || value >= 1 && value <= 16 && (!!asText2(message) || Array.isArray(details))));
 }
 function inBandShape(value) {
   if (Array.isArray(value))
@@ -2672,7 +2956,15 @@ function normalizeCandidate(value) {
   if (Array.isArray(content?.parts))
     candidate.content = { ...content, parts: content.parts.map((part) => {
       const entry = asRecord3(part);
-      return entry ? aliases(entry, partFields) : part;
+      if (!entry)
+        return part;
+      const normalized = aliases(entry, partFields);
+      for (const field of ["inlineData", "fileData"]) {
+        const data = asRecord3(normalized[field]);
+        if (data)
+          normalized[field] = aliases(data, ["mimeType", "fileUri"]);
+      }
+      return normalized;
     }) };
   return candidate;
 }
@@ -2753,13 +3045,23 @@ function rewriteSSE(source, observe, signal, redactError, onError) {
     if (data.length) {
       const raw = data.join(`
 `);
-      const body = unwrapAICodeChunk(raw, observe, redactError);
+      let body = unwrapAICodeChunk(raw, observe, redactError);
       let failed = false;
       try {
         failed = !!(inBandShape(JSON.parse(raw)) & errorShape);
       } catch {}
-      if (failed)
+      if (failed) {
         await onError?.(raw);
+        const envelope = asRecord3(JSON.parse(body));
+        if (envelope && !(Array.isArray(envelope.candidates) && envelope.candidates.length)) {
+          const error = asRecord3(envelope.error);
+          if (error)
+            error.code = inBandStatus(error);
+          else if (asText2(envelope.error))
+            envelope.error = { code: 502, message: envelope.error };
+          body = JSON.stringify(envelope);
+        }
+      }
       for (const row of body.split(`
 `))
         lines.push(`data: ${row}`);
@@ -3054,21 +3356,21 @@ function flattenObjectUnion(schema, keyword) {
   const options = new Map;
   for (const branch of branches) {
     for (const [name, value] of Object.entries(asRecord3(branch.properties) ?? {})) {
-      const group = options.get(name) ?? { values: [], branches: 0 };
-      if (!group.values.some((option) => isDeepStrictEqual4(option, value)))
-        group.values.push(value);
-      group.branches++;
-      options.set(name, group);
+      const group2 = options.get(name) ?? { values: [], branches: 0 };
+      if (!group2.values.some((option) => isDeepStrictEqual4(option, value)))
+        group2.values.push(value);
+      group2.branches++;
+      options.set(name, group2);
     }
   }
   const properties = new Map(Object.entries(asRecord3(schema.properties) ?? {}));
-  for (const [name, group] of options) {
-    const { values } = group;
+  for (const [name, group2] of options) {
+    const { values } = group2;
     const alternative = values.length === 1 ? values[0] : { anyOf: values };
     const existing = properties.get(name);
     if (!properties.has(name))
       properties.set(name, alternative);
-    else if (group.branches === branches.length && !isDeepStrictEqual4(existing, alternative)) {
+    else if (group2.branches === branches.length && !isDeepStrictEqual4(existing, alternative)) {
       properties.set(name, { allOf: [existing, alternative] });
     }
   }
@@ -3468,8 +3770,8 @@ function createSignatureReplay(now) {
           const result = results.get(id);
           if (results.has(id) && (!result || result.value.name !== value.name))
             continue;
-          clean[field] = value;
-          if (result) {
+          clean[field] = claude ? { ...value, id } : value;
+          if (result && !claude) {
             const { id: _id, ...restored } = result.value;
             result.clean[result.field] = restored;
           }
@@ -3714,10 +4016,10 @@ function parseBucket(data) {
   };
 }
 function parseGroups(value) {
-  return rows(value).map((group) => ({
-    displayName: asText2(field(group, "displayName")),
-    description: asText2(group.description),
-    buckets: rows(group.buckets).map(parseBucket).filter((bucket) => bucket.bucketId || bucket.displayName || bucket.resetTime || bucket.remainingFraction !== null || bucket.remainingAmount !== null)
+  return rows(value).map((group2) => ({
+    displayName: asText2(field(group2, "displayName")),
+    description: asText2(group2.description),
+    buckets: rows(group2.buckets).map(parseBucket).filter((bucket) => bucket.bucketId || bucket.displayName || bucket.resetTime || bucket.remainingFraction !== null || bucket.remainingAmount !== null)
   }));
 }
 function parseSummary(value) {
@@ -4015,10 +4317,10 @@ function parseCCPAQuota(quotaBody, summaryBody, catalog) {
     const summaryError = summaryData.error ?? asRecord3(summaryData.response)?.error;
     if (summaryError != null)
       throw responseError(summaryError);
-    groups = parseGroups(summaryData.groups).map((group) => ({
-      ...group,
-      buckets: group.buckets.filter((bucket) => !bucket.disabled).map((bucket) => bucket.remainingFraction === null && bucket.remainingAmount === null && bucket.resetTime ? { ...bucket, remainingFraction: 0 } : bucket)
-    })).filter((group) => group.buckets.length > 0);
+    groups = parseGroups(summaryData.groups).map((group2) => ({
+      ...group2,
+      buckets: group2.buckets.filter((bucket) => !bucket.disabled).map((bucket) => bucket.remainingFraction === null && bucket.remainingAmount === null && bucket.resetTime ? { ...bucket, remainingFraction: 0 } : bucket)
+    })).filter((group2) => group2.buckets.length > 0);
     description = asText2(summaryData.description);
   }
   const buckets = Array.from(grouped.values(), ({ modelIds, ...bucket }) => ({
@@ -4179,9 +4481,9 @@ function formatPlanTier(tier) {
   }
 }
 function groupWindows(groups, hasModelBuckets) {
-  return groups.flatMap((group) => {
-    const pool = poolName(group.displayName);
-    return group.buckets.filter((bucket) => !bucket.disabled).map((bucket) => {
+  return groups.flatMap((group2) => {
+    const pool = poolName(group2.displayName);
+    return group2.buckets.filter((bucket) => !bucket.disabled).map((bucket) => {
       const span = windowSpan(bucket.window) || windowSpan(bucket.refreshWindowLabel) || windowSpan(bucket.displayName) || windowSpan(bucket.bucketId);
       return {
         name: poolWindowName(bucket, pool, span),
@@ -4200,7 +4502,7 @@ function groupWindows(groups, hasModelBuckets) {
 function snapshotFromStatus(quota, now) {
   const credit = creditsUsable(quota);
   const allGroups = [...quota.summary?.groups ?? [], ...quota.groups];
-  const familyPools = allGroups.map((group) => ({ pool: poolName(group.displayName), about: `${group.displayName} ${group.description}`.toLowerCase() })).filter(({ pool }) => pool && !/\d/.test(pool));
+  const familyPools = allGroups.map((group2) => ({ pool: poolName(group2.displayName), about: `${group2.displayName} ${group2.description}`.toLowerCase() })).filter(({ pool }) => pool && !/\d/.test(pool));
   const poolForFamily = (family) => {
     const key = family.toLowerCase();
     return key ? familyPools.find(({ about }) => about.includes(key))?.pool ?? "" : "";
@@ -4674,10 +4976,28 @@ function buildLoader(deps, tm, opts, scopeAuth) {
       const state = await readStateForNetwork(deps.stateDir, accountId);
       const { model: catalog, quotaResetRevision: resetRevision = 0 } = state;
       const model = resolveReroute(catalog ?? { reroutes: {} }, route.model);
-      const effort = asText2(catalog?.models[model]?.variants?.[requestedEffort]?.thinkingLevel) || requestedEffort;
-      const effectiveLevel = requestThinkingLevel(gemini, effort);
+      let effort = asText2(catalog?.models[model]?.variants?.[requestedEffort]?.thinkingLevel) || requestedEffort;
+      let effectiveLevel = requestThinkingLevel(gemini, effort);
       const sentModel = resolveVariantModel(catalog, model, effectiveLevel);
-      const modelEnum = asText2(catalog?.modelEnums[sentModel]) || asText2(catalog?.modelEnums[model]) || asText2(catalog?.modelEnums[route.model]);
+      const switched = model.startsWith("gemini-") && sentModel !== model;
+      if (switched && effectiveLevel) {
+        const resolved = Object.entries(catalog?.variantModels?.[model] ?? {}).find(([, id]) => id === sentModel)?.[0];
+        if (resolved === "tiered") {
+          const levels = catalog?.models[model]?.variants ?? {};
+          if (Object.keys(levels).length && !Object.hasOwn(levels, effectiveLevel))
+            return problem(400, "Unsupported tiered thinking level.");
+        } else if (resolved && resolved !== effectiveLevel) {
+          effectiveLevel = effort = resolved;
+          const config = asRecord3(gemini.generationConfig);
+          const thinking = asRecord3(config?.thinkingConfig);
+          if (thinking)
+            gemini.generationConfig = { ...config, thinkingConfig: { ...thinking, thinkingLevel: resolved } };
+        }
+      }
+      if (searchDisabled(catalog, sentModel) && Array.isArray(gemini.tools) && gemini.tools.some((tool) => asRecord3(tool)?.googleSearch != null || asRecord3(tool)?.googleSearchRetrieval != null)) {
+        return problem(400, "Web search is disabled for the selected model.");
+      }
+      const modelEnum = asText2(catalog?.modelEnums[sentModel]) || (switched ? "" : asText2(catalog?.modelEnums[model]) || asText2(catalog?.modelEnums[route.model]));
       const mustUseCCPA = route.countTokens || requiresV1InternalRoute(gemini, effort);
       try {
         gemini = sanitizeToolSchemas(gemini, { flattenUnions: isCreditsModel(sentModel) });
@@ -4699,7 +5019,7 @@ function buildLoader(deps, tm, opts, scopeAuth) {
       const beforeQuotaProject = quotaProjectOf(before);
       const wantAICode = opts.preferAICode() && !mustUseCCPA && paidTierOf(before, catalog) !== "";
       const cooldownUntil = route.countTokens ? 0 : activeQuotaCooldownUntil(state, beforeQuotaProject, [route.model, model, sentModel], deps.now());
-      const aicodeExperience = asText2(catalog?.experiences[sentModel]) || asText2(catalog?.experiences[model]);
+      const aicodeExperience = asText2(catalog?.experiences[sentModel]) || (switched ? "" : asText2(catalog?.experiences[model]));
       const creditsCatalogEligible = (activeMode) => activeMode === "aicode" ? catalog?.source === "aicode" && catalog.models[model]?.id === model && !!aicodeExperience : (catalog?.source === "ccpa" || catalog?.source === "aicode") && catalog.models[model]?.id === model;
       const plannedMode = wantAICode ? "aicode" : "ccpa";
       const canProbePaidDuringCooldown = cooldownUntil > 0 && !route.countTokens && opts.useCreditsFallback() && isCreditsModel(sentModel) && creditsCatalogEligible(plannedMode) && !(state.aicodeCooldownUntil > deps.now()) && !(state.creditsUnavailableProject === beforeQuotaProject && state.creditsUnavailableUntil > deps.now()) && !state.quotaResetGuards?.some((guard) => guard.pending);
@@ -4784,7 +5104,7 @@ function buildLoader(deps, tm, opts, scopeAuth) {
         labels: clean.labels,
         now: deps.now()
       });
-      const outputLimit = catalog?.outputLimits?.[sentModel] ?? catalog?.models[model]?.limit.output;
+      const outputLimit = switched && !effectiveLevel ? undefined : catalog?.outputLimits?.[sentModel] ?? (switched ? undefined : catalog?.models[model]?.limit.output);
       const frame = {
         gemini: clean,
         model: sentModel,
@@ -4874,8 +5194,7 @@ function buildLoader(deps, tm, opts, scopeAuth) {
           parsed = asRecord3(JSON.parse(raw));
         } catch {}
         const errObj = asRecord3(parsed?.error) ?? asRecord3(asRecord3(parsed?.response)?.error);
-        const inBandStatus = errObj?.code === 429 || errObj?.code === "429" || errObj?.status === "RESOURCE_EXHAUSTED" ? 429 : status;
-        if (inBandStatus === 429) {
+        if (errObj && inBandStatus(errObj) === 429) {
           const decision = classify(429, raw, new Headers, deps.now());
           if (decision.kind === "exhausted" && await sameProjectAccount(signal)) {
             await recordPassiveExhaustion(decision).catch(() => {});
@@ -5268,7 +5587,7 @@ function loginResult(tokens, accountId, project) {
   };
 }
 function bindLoopback(server, port) {
-  return new Promise((resolve, reject) => {
+  return new Promise((resolve2, reject) => {
     function onError(error) {
       server.off("listening", onListening);
       reject(error);
@@ -5277,7 +5596,7 @@ function bindLoopback(server, port) {
       server.off("error", onError);
       const address = server.address();
       if (address && typeof address !== "string")
-        resolve(address.port);
+        resolve2(address.port);
       else
         reject(new Error);
     }
@@ -5309,8 +5628,8 @@ async function startLoopbackSignIn(deps, _inputs, { signal, timeoutMs = 300000 }
   });
   let delivered = false;
   let resolveDelivery;
-  const delivery = new Promise((resolve) => {
-    resolveDelivery = resolve;
+  const delivery = new Promise((resolve2) => {
+    resolveDelivery = resolve2;
   });
   const stopWaiting = () => finish(cancelled());
   const server = createServer((request, response) => {
@@ -5650,7 +5969,7 @@ async function requestCatalog(deps, service, url, token, init, signal, accountId
   const record = asRecord3(parsed);
   if (!record)
     throw invalidResponse(service);
-  if (record.error != null)
+  if (record.error != null || asRecord3(record.response)?.error != null)
     throw new CatalogRequestError(`${service} returned an upstream error.`);
   return record;
 }
@@ -5710,12 +6029,17 @@ async function fetchAICodeLicenses(deps, token, quotaProject, signal, accountId)
   });
   return { userTier: tiers.find(Boolean) || asText2(field2(data, "userTier")) };
 }
+function searchCapability(data) {
+  const value = field2(data, "supportsWebSearch") ?? data.searches;
+  return typeof value === "boolean" ? { searches: value } : {};
+}
 function parseAICodeModel(data) {
   const name = asText2(data.name) || asText2(field2(data, "modelName"));
   const generation = asRecord3(field2(data, "generationConfig"));
   const thinking = asRecord3(field2(generation, "thinkingConfig")) ?? generation;
   const includeThoughts = field2(thinking, "includeThoughts");
   return {
+    ...searchCapability(data),
     modelId: normalizeModelID(asText2(field2(data, "modelId")) || name),
     name,
     displayName: asText2(field2(data, "displayName")),
@@ -5740,23 +6064,29 @@ function parseAICodeModel(data) {
 }
 function parseAliases(data, blocked) {
   const reroutes = new Map;
+  const reserved = new Set;
   const deprecatedEnums = new Map;
-  const add = (key, target, modelEnum = "") => {
+  const add2 = (key, target, modelEnum = "") => {
     const alias = normalizeModelID(key);
     const id = normalizeModelID(target);
-    if (!alias || !id || alias === id || blocked.has(alias) || blocked.has(id))
+    if (!alias || !id || alias === id || blocked.has(alias))
       return;
+    if (blocked.has(id)) {
+      reserved.add(alias);
+      return;
+    }
     reroutes.set(alias, id);
     if (modelEnum)
       deprecatedEnums.set(alias, modelEnum);
   };
   for (const [alias, target] of Object.entries(asRecord3(field2(data, "deprecatedModelReroutes")) ?? {}))
-    add(alias, asText2(target));
+    add2(alias, asText2(target));
   for (const [alias, value] of Object.entries(asRecord3(field2(data, "deprecatedModelIds")) ?? {})) {
     const entry = asRecord3(value);
-    add(alias, asText2(field2(entry, "newModelId")), asText2(field2(entry, "newModelEnum")));
+    add2(alias, asText2(field2(entry, "newModelId")), asText2(field2(entry, "newModelEnum")));
   }
   return {
+    ...reserved.size ? { reservedAliases: [...reserved, ...reroutes.keys()] } : {},
     ...reroutes.size ? { reroutes: Object.fromEntries(reroutes) } : {},
     ...deprecatedEnums.size ? { deprecatedEnums: Object.fromEntries(deprecatedEnums) } : {}
   };
@@ -5843,6 +6173,7 @@ async function fetchCCPAAvailableModels(deps, token, project, signal, accountId)
     const wireLevel = field2(entry, "thinkingLevel");
     const thinkingLevel = normalizeThinkingLevel(int32(wireLevel) === 100 ? "xhigh" : enumName2(wireLevel, ccpaThinking));
     entries.set(id, {
+      ...searchCapability(entry),
       displayName: asText2(field2(entry, "displayName")),
       description: asText2(entry.description),
       inputTokenLimit: limit(field2(entry, "maxTokens") ?? field2(entry, "inputTokenLimit")),
@@ -5886,12 +6217,21 @@ function aicodeOutputLimits(models) {
   }
   return Object.fromEntries(limits);
 }
+function familyHints(variants, entries) {
+  const nativeFamilies = entries.map(([id]) => id).filter((id) => Object.hasOwn(variants, id));
+  const searchDisabled2 = entries.filter(([, entry]) => entry.searches === false).map(([id]) => id);
+  return {
+    nativeFamilies,
+    ...searchDisabled2.length ? { searchDisabled: searchDisabled2 } : {}
+  };
+}
 async function discoverCCPAWithAccess(deps, auth, signal) {
   await assertAccountActive(deps, auth.accountId);
   const raw = await fetchCCPAAvailableModels(deps, auth.access, authProject(auth), signal, auth.accountId);
   const variantModels = variantModelsFromCCPA(raw);
   return {
     project: quotaProjectOf(auth),
+    ...familyHints(variantModels, Object.entries(raw.entries)),
     models: catalogFromCCPA(raw),
     modelEnums: Object.fromEntries([
       ...Object.entries(raw.deprecatedEnums ?? {}),
@@ -5907,6 +6247,28 @@ async function discoverCCPAWithAccess(deps, auth, signal) {
     outputLimits: Object.fromEntries(Object.entries(raw.entries).filter(([, entry]) => !entry.unavailable && entry.outputTokenLimit > 0).map(([id, entry]) => [id, entry.outputTokenLimit]))
   };
 }
+function aicodeCatalog(config, auth) {
+  const modelEnums = new Map;
+  for (const model of enabledAICodeModels(config.models)) {
+    const id = aicodeModelID(model);
+    if (model.clientModelEnumName && !modelEnums.has(id))
+      modelEnums.set(id, model.clientModelEnumName);
+  }
+  const variantModels = variantModelsFromAICode(config.models, config);
+  return {
+    project: quotaProjectOf(auth),
+    ...familyHints(variantModels, enabledAICodeModels(config.models).map((m) => [aicodeModelID(m), m])),
+    models: catalogFromAICode(config.models, config.experiences, config),
+    modelEnums: { ...config.deprecatedEnums, ...Object.fromEntries(modelEnums) },
+    reroutes: config.reroutes ?? {},
+    experiences: config.experiences,
+    ...Object.keys(variantModels).length ? { variantModels } : {},
+    userTier: config.userTier,
+    source: "aicode",
+    paidTierVerified: config.paidTierVerified,
+    outputLimits: aicodeOutputLimits(config.models)
+  };
+}
 async function discoverAICodeWithSnapshot(deps, tm, auth, accountId, signal) {
   await assertAccountActive(deps, accountId);
   const scoped = await tm.aicode(async () => auth, async () => false, accountId, { signal });
@@ -5918,25 +6280,7 @@ async function discoverAICodeWithSnapshot(deps, tm, auth, accountId, signal) {
   }
   try {
     const config = await loadAICodeConfig(deps, scoped.token, authProject(auth), signal, undefined, accountId);
-    const modelEnums = new Map;
-    for (const model of enabledAICodeModels(config.models)) {
-      const id = aicodeModelID(model);
-      if (model.clientModelEnumName && !modelEnums.has(id))
-        modelEnums.set(id, model.clientModelEnumName);
-    }
-    const variantModels = variantModelsFromAICode(config.models);
-    return {
-      project: quotaProjectOf(auth),
-      models: catalogFromAICode(config.models, config.experiences),
-      modelEnums: { ...config.deprecatedEnums, ...Object.fromEntries(modelEnums) },
-      reroutes: config.reroutes ?? {},
-      experiences: config.experiences,
-      ...Object.keys(variantModels).length ? { variantModels } : {},
-      userTier: config.userTier,
-      source: "aicode",
-      paidTierVerified: config.paidTierVerified,
-      outputLimits: aicodeOutputLimits(config.models)
-    };
+    return aicodeCatalog(config, auth);
   } catch (error) {
     requireActive2(signal);
     if (error instanceof CatalogRequestError && error.routeUnavailable)
@@ -5975,25 +6319,7 @@ async function discover(deps, tm, getAuth, save, accountId, { preferAICode = tru
       try {
         const config = await loadAICodeConfig(deps, scoped.token, authProject(observed), signal, check, accountId);
         await check();
-        const modelEnums = new Map;
-        for (const model of enabledAICodeModels(config.models)) {
-          const id = aicodeModelID(model);
-          if (model.clientModelEnumName && !modelEnums.has(id))
-            modelEnums.set(id, model.clientModelEnumName);
-        }
-        const variantModels = variantModelsFromAICode(config.models);
-        return {
-          project: quotaProjectOf(observed),
-          models: catalogFromAICode(config.models, config.experiences),
-          modelEnums: { ...config.deprecatedEnums, ...Object.fromEntries(modelEnums) },
-          reroutes: config.reroutes ?? {},
-          experiences: config.experiences,
-          ...Object.keys(variantModels).length ? { variantModels } : {},
-          userTier: config.userTier,
-          source: "aicode",
-          paidTierVerified: config.paidTierVerified,
-          outputLimits: aicodeOutputLimits(config.models)
-        };
+        return aicodeCatalog(config, observed);
       } catch (error) {
         requireActive2(signal);
         if (!(error instanceof CatalogRequestError && error.routeUnavailable))
@@ -6679,20 +7005,29 @@ function searchModelRank(id) {
   return 2;
 }
 function pickSearchModel(catalog) {
-  const resolve = (raw) => {
+  const resolve2 = (raw) => {
     const base = resolveReroute(catalog ?? { reroutes: {} }, raw);
     const sent = resolveVariantModel(catalog, base, "");
-    const modelEnum = asText2(catalog?.modelEnums[sent]) || asText2(catalog?.modelEnums[base]) || asText2(catalog?.modelEnums[raw]);
+    const modelEnum = asText2(catalog?.modelEnums[sent]) || (sent === base ? asText2(catalog?.modelEnums[raw]) : "");
     return { model: sent || base || raw, modelEnum };
   };
-  const rankCandidates = (ids) => ids.map(normalizeModelID).filter((id) => id && supportsNativeWebSearch(id, catalog?.models[id]?.modalities.output)).sort((a, b) => searchModelRank(a) - searchModelRank(b));
+  const rankCandidates = (ids) => ids.map(normalizeModelID).filter((id) => {
+    const { model } = resolve2(id);
+    return !searchDisabled(catalog, id) && !searchDisabled(catalog, model) && supportsNativeWebSearch(id, catalog?.models[id]?.modalities.output) && supportsNativeWebSearch(model, catalog?.models[model]?.modalities.output);
+  }).sort((a, b) => searchModelRank(a) - searchModelRank(b));
   const advertised = rankCandidates(catalog?.webSearchModelIds ?? []);
   if (advertised.length)
-    return resolve(advertised[0]);
+    return resolve2(advertised[0]);
   const discovered = rankCandidates(Object.values(catalog?.models ?? {}).filter((model) => model.searches === true || supportsNativeWebSearch(model.id, model.modalities.output)).map((model) => model.id));
   if (discovered.length)
-    return resolve(discovered[0]);
-  return resolve(DEFAULT_SEARCH_MODEL);
+    return resolve2(discovered[0]);
+  const members = rankCandidates(Object.values(catalog?.variantModels ?? {}).flatMap((levels) => Object.values(levels)));
+  if (members.length)
+    return resolve2(members[0]);
+  if (catalog && (catalog.searchDisabled?.length || Object.values(catalog.models).some((m) => m.searches === false))) {
+    throw new SearchRefusalError(400, "No discovered model allows web search.");
+  }
+  return resolve2(DEFAULT_SEARCH_MODEL);
 }
 function trimSnippet(text) {
   const cleaned = text.replace(/\s+/g, " ").trim();
@@ -6775,7 +7110,7 @@ function extractSearchPages(payload, limit2) {
   }
   return pages;
 }
-function inBandStatus(error) {
+function inBandStatus2(error) {
   const code = typeof error.code === "number" && Number.isInteger(error.code) ? error.code : 0;
   if (code >= 400 && code < 600)
     return code;
@@ -6922,7 +7257,7 @@ function buildSearchHook(deps, tm, scopeAuth) {
             }
             const inBand = asRecord3(asRecord3(parsed)?.error);
             if (inBand) {
-              throw new SearchRefusalError(inBandStatus(inBand), "Antigravity Google Search returned an upstream error.");
+              throw new SearchRefusalError(inBandStatus2(inBand), "Antigravity Google Search returned an upstream error.");
             }
             return extractSearchPages(parsed, limit2);
           }

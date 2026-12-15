@@ -356,3 +356,54 @@ test("discovery records variantModels for collapsed thinking variants on AICode 
   })
   expect(ccpaResult.modelEnums["gemini-3.1-pro-high"]).toBe("M37")
 })
+
+test("Gemini families honor group limits, disabled targets and explicit aliases", async () => {
+  const group = { supportedThinkingLevels: [{ thinkingSuffix: "high" }, { thinkingSuffix: "low" }] }
+  route = () => Response.json({ models: {
+    "gemini-a-high": { maxOutputTokens: 0 }, "gemini-a-low": { maxOutputTokens: 300 }, "gemini-a-xhigh": { maxOutputTokens: 400 },
+    "gemini-b-high": { maxOutputTokens: 0 }, "gemini-c-high": {}, "gemini-c": { authorized: false },
+    "gemini-d-high": {}, "gemini-e-low": {}, "gemini-f-tiered": {}, "gemini-g-tiered-high": {},
+    "gemini-other": {}, "gemini-blocked": { disabled: true },
+  }, groupedModels: { "gemini-a": group, "gemini-b": group },
+  deprecatedModelReroutes: { "gemini-d": "gemini-other", "gemini-e": "gemini-blocked" } })
+  const { models, variantModels, reroutes } = await runDiscovery({ preferAICode: false })
+  expect(variantModels).toEqual({ "gemini-a": { low: "gemini-a-low" }, "gemini-f": { tiered: "gemini-f-tiered" } })
+  expect(models["gemini-a"].variants).toEqual({ low: { thinkingLevel: "low" } })
+  expect(models["gemini-a"].former).toEqual(["gemini-a-low"])
+  for (const id of ["gemini-b", "gemini-c", "gemini-d", "gemini-e", "gemini-g-tiered"]) expect(models[id]).toBeUndefined()
+  for (const id of ["gemini-a-high", "gemini-a-xhigh", "gemini-b-high", "gemini-d-high", "gemini-e-low"]) expect(models[id]).toBeDefined()
+  expect(reroutes).toEqual({ "gemini-d": "gemini-other" })
+  expect(models["gemini-other"].former).toContain("gemini-d")
+})
+
+test("AICode singleton and mixed enum families use deterministic default metadata and concrete levels", async () => {
+  route = (path) => path === configPath ? Response.json({ availableModels: [
+    { modelId: "gemini-one-low", outputTokenLimit: 1024 },
+    { modelId: "gemini-new-medium", outputTokenLimit: 1000, clientModelEnumName: "M_MED" },
+    { modelId: "gemini-new-high", outputTokenLimit: 2000, supportedThinkingLevels: ["MINIMAL"] },
+  ] }) : reply(path)
+  const catalog = await runDiscovery()
+  expect(catalog.models["gemini-one"].former).toEqual(["gemini-one-low"])
+  expect(catalog.models["gemini-new"].limit.output).toBe(2000)
+  expect(Object.keys(catalog.models["gemini-new"].variants)).toEqual(["medium", "high"])
+  expect(catalog.variantModels?.["gemini-new"].high).toBe("gemini-new-high")
+})
+
+test("search capability follows the selected default and explicit false wins over generic Gemini hints", async () => {
+  route = () => Response.json({ models: {
+    "gemini-test-low": {}, "gemini-test-high": { supports_web_search: false }, "gemini-new-high": {},
+    "gemini-nano-banana-3": {}, "gemini-native": {}, "gemini-native-low": { maxOutputTokens: 1000 },
+  }, webSearchModelIds: ["gemini-test-high"] })
+  const result = await runDiscovery({ preferAICode: false })
+  expect(result.searchDisabled).toEqual(["gemini-test-high"])
+  expect(result.models["gemini-test"].searches).toBe(false)
+  expect(result.models["gemini-new"].searches).toBe(true)
+  expect(result.models["gemini-nano-banana-3"].modalities.output).toContain("image")
+  expect(result.nativeFamilies).toEqual(["gemini-native"])
+})
+
+test("wrapped in-band discovery denials cannot replace the cached catalog or trigger a second route", async () => {
+  route = () => Response.json({ response: { error: { code: 403, message: "denied" } }, availableModels: [{ modelId: "gemini-fake" }] })
+  await expect(runDiscovery()).rejects.toThrow("upstream error")
+  expect(requests).toHaveLength(1)
+})

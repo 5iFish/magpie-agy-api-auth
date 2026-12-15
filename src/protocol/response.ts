@@ -17,10 +17,23 @@ const reasons = [
 const responseFields = ["usageMetadata", "responseId", "modelVersion", "promptFeedback", "totalTokens", "cachedContentTokenCount"]
 const candidateFields = ["finishReason", "finishMessage", "safetyRatings", "citationMetadata", "groundingMetadata", "tokenCount"]
 const partFields = ["thoughtSignature", "functionCall", "functionResponse", "inlineData", "fileData", "executableCode", "codeExecutionResult"]
-const rpcErrors = new Set([
-  "CANCELLED", "UNKNOWN", "INVALID_ARGUMENT", "DEADLINE_EXCEEDED", "NOT_FOUND", "ALREADY_EXISTS", "RESOURCE_EXHAUSTED",
-  "FAILED_PRECONDITION", "ABORTED", "OUT_OF_RANGE", "UNIMPLEMENTED", "INTERNAL", "UNAVAILABLE", "DATA_LOSS", "UNAUTHENTICATED",
-])
+// Canonical gRPC statuses in numeric order (0 = OK has no error mapping).
+const rpcNames = ["", "CANCELLED", "UNKNOWN", "INVALID_ARGUMENT", "DEADLINE_EXCEEDED", "NOT_FOUND", "ALREADY_EXISTS",
+  "PERMISSION_DENIED", "RESOURCE_EXHAUSTED", "FAILED_PRECONDITION", "ABORTED", "OUT_OF_RANGE", "UNIMPLEMENTED",
+  "INTERNAL", "UNAVAILABLE", "DATA_LOSS", "UNAUTHENTICATED"]
+const rpcHTTP = [502, 499, 500, 400, 504, 404, 409, 403, 429, 400, 409, 400, 501, 500, 503, 500, 401]
+
+export function inBandStatus(error: JSONRecord): number {
+  let rpc = 0
+  for (const raw of [error.code, error.status_code, error.statusCode]) {
+    const code = typeof raw === "string" && /^\d+$/.test(raw.trim()) ? Number(raw) : raw
+    if (typeof code !== "number" || !Number.isInteger(code)) continue
+    if (code >= 400 && code < 600) return code
+    if (!rpc && code > 0 && code < rpcHTTP.length) rpc = code
+  }
+  return rpcHTTP[rpc || rpcNames.indexOf(asText(error.status).toUpperCase())] ?? 502
+}
+
 const errorShape = 1
 const geminiShape = 2
 const isGeminiPayload = (key: string, value: unknown) => key === "candidates" ? Array.isArray(value)
@@ -30,9 +43,9 @@ function inBandError(record: JSONRecord): boolean {
   const { error, errors, code, status, message, details, reason } = record
   const statusName = asText(status).toUpperCase()
   const typedReason = record["@type"] === "type.googleapis.com/google.rpc.ErrorInfo" && !!asText(reason)
-  return error != null || typedReason || STRICT_DENIAL_REASONS.has(asText(reason).toUpperCase()) ||
+  return !!asRecord(error) || !!asText(error) || typedReason || STRICT_DENIAL_REASONS.has(asText(reason).toUpperCase()) ||
     (Array.isArray(errors) ? errors.length > 0 : !!asRecord(errors)) ||
-    STRICT_DENIAL_REASONS.has(statusName) || rpcErrors.has(statusName) ||
+    STRICT_DENIAL_REASONS.has(statusName) || rpcNames.indexOf(statusName) > 0 ||
     [code, status].some((value) => typeof value === "number" && Number.isInteger(value) &&
       (value >= 400 && value < 600 || value >= 1 && value <= 16 && (!!asText(message) || Array.isArray(details))))
 }
@@ -103,7 +116,13 @@ function normalizeCandidate(value: unknown): unknown {
   const content = asRecord(candidate.content)
   if (Array.isArray(content?.parts)) candidate.content = { ...content, parts: content.parts.map((part: unknown) => {
     const entry = asRecord(part)
-    return entry ? aliases(entry, partFields) : part
+    if (!entry) return part
+    const normalized = aliases(entry, partFields)
+    for (const field of ["inlineData", "fileData"]) {
+      const data = asRecord(normalized[field])
+      if (data) normalized[field] = aliases(data, ["mimeType", "fileUri"])
+    }
+    return normalized
   }) }
   return candidate
 }
@@ -196,10 +215,19 @@ export function rewriteSSE(source: ReadableStream<Uint8Array>, observe?: Observe
   async function event(): Promise<string> {
     if (data.length) {
       const raw = data.join("\n")
-      const body = unwrapAICodeChunk(raw, observe, redactError)
+      let body = unwrapAICodeChunk(raw, observe, redactError)
       let failed = false
       try { failed = !!(inBandShape(JSON.parse(raw)) & errorShape) } catch {}
-      if (failed) await onError?.(raw)
+      if (failed) {
+        await onError?.(raw)
+        const envelope = asRecord(JSON.parse(body))
+        if (envelope && !(Array.isArray(envelope.candidates) && envelope.candidates.length)) {
+          const error = asRecord(envelope.error)
+          if (error) error.code = inBandStatus(error)
+          else if (asText(envelope.error)) envelope.error = { code: 502, message: envelope.error }
+          body = JSON.stringify(envelope)
+        }
+      }
       for (const row of body.split("\n")) lines.push(`data: ${row}`)
     }
     const output = lines.length ? `${lines.join("\n")}\n\n` : ""

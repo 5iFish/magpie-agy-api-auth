@@ -1,3 +1,4 @@
+import { fillClaudeToolIDs } from "./claude-tools"
 import { randomUUID } from "node:crypto"
 import { asRecord } from "../auth/token"
 import { normalizeThinkingLevel } from "../models/catalog"
@@ -109,12 +110,27 @@ const normalizeTool: Normalizer = (value) => normalizeFields(value, ["codeExecut
     dynamicRetrievalConfig: (value) => normalizeFields(value, ["dynamicThreshold"]),
   }),
 })
+function normalizeImageConfig(value: unknown) {
+  const image = asRecord(normalizeFields(value, ["aspectRatio", "imageSize"], {
+    imageOutputOptions: (options) => normalizeFields(options, ["mimeType", "compressionQuality"]),
+  }))
+  if (!image) return value
+  if (typeof image.imageSize === "string" && /^[1248]k$/i.test(image.imageSize)) image.imageSize = image.imageSize.toUpperCase()
+  if (typeof image.background === "string" && /^(auto|opaque|transparent)$/i.test(image.background)) image.background = image.background.toUpperCase()
+  if (typeof image.task === "string" && /^(upscale|svg[-_]layering)$/i.test(image.task)) image.task = image.task.toUpperCase().replace("-", "_")
+  const options = asRecord(image.imageOutputOptions)
+  if (typeof options?.mimeType === "string" && /^(png|jpg|jpeg|webp|gif)$/i.test(options.mimeType)) {
+    options.mimeType = `image/${options.mimeType.toLowerCase().replace("jpg", "jpeg")}`
+  }
+  return image
+}
+
 const normalizeGenerationConfig: Normalizer = (value) => normalizeFields(value, [
   "maxOutputTokens", "topP", "topK", "candidateCount", "stopSequences", "presencePenalty", "frequencyPenalty",
   "responseMimeType", "responseJsonSchema", "responseModalities", "responseLogprobs", "mediaResolution",
 ], {
   thinkingConfig: (value) => normalizeFields(value, ["thinkingLevel", "thinkingBudget", "includeThoughts"]),
-  responseSchema: normalizeSchema,
+  responseSchema: normalizeSchema, imageConfig: normalizeImageConfig,
 })
 
 /** Normalize before routing, signature replay and schema sanitation; never rewrite arbitrary JSON payloads. */
@@ -208,7 +224,7 @@ export function isWebSearchRequest(gemini: JSONRecord): boolean {
 }
 
 export function pickRequestType(model: string, _effort: string, gemini?: JSONRecord): string {
-  if (/(?:^|-)image(?:-|$)|^imagen(?:-|$)/i.test(model)) return "image_gen"
+  if (/(?:^|-)image(?:-|$)|^imagen(?:-|$)|^gemini-nano-banana-3$/i.test(model)) return "image_gen"
   if (gemini && isWebSearchRequest(gemini)) return "web_search"
   return "agent"
 }
@@ -314,6 +330,7 @@ function geminiRequest(input: FrameInput, mode: "aicode" | "ccpa", envelope?: Ag
     const chosen = thinkingLevelOf(input.effort, mode)
     if (chosen) request.generationConfig = { ...config, thinkingConfig: { thinkingLevel: chosen } }
   }
+  if (isClaudeModel(input.model)) fillClaudeToolIDs(request.contents)
   normalizeGeneration(request, input)
   defaultClaudeToolMode(request, input, mode)
   return orderObjectKeys(request, agentRequestOrder)

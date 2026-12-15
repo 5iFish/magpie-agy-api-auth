@@ -630,3 +630,84 @@ test("a googleSearch-only request uses requestType web_search without agent labe
     groundingChunks: [{ web: { uri: "https://example.test/p", title: "Example" } }],
   })
 })
+
+test("a streamed Claude call with an assigned ID keeps it on resend after signature validation", async () => {
+  const loader = await plugin({ prefer: false }).load()
+  const headers = { "x-magpie-session": "session" }
+  const claude = "claude-sonnet-5-5"
+  const part = { functionCall: { name: "lookup", args: {} }, thoughtSignature: "opaque-claude" }
+  handle = () => new Response(`data: ${JSON.stringify({ response: toolReply([part]) })}\n\n`, {
+    headers: { "content-type": "text/event-stream" },
+  })
+  const output = await (await loader.fetch(target(claude, "streamGenerateContent"), post(input, headers))).text()
+  const visible = JSON.parse(output.slice(6)).candidates[0].content.parts[0]
+  const { id } = visible.functionCall
+  expect(id).toMatch(/^call_/)
+  handle = vendor
+  await (await loader.fetch(target(claude), post({ contents: [
+    { role: "model", parts: [{ functionCall: visible.functionCall }] },
+    { role: "user", parts: [{ functionResponse: { name: "lookup", response: {} } }] },
+  ] }, headers))).text()
+  const { contents } = JSON.parse(hits.at(-1)!.body).request
+  expect(contents[0].parts[0]).toEqual(visible)
+  expect(contents[1].parts[0].functionResponse.id).toBe(id)
+})
+
+test("cached Gemini family routes body thinkingLevel, corrects fallback and preserves direct IDs", async () => {
+  const family = "gemini-4-neon"
+  await updateState(directory, account, () => ({ model: {
+    source: "ccpa", fetchedAt: now, modelEnums: { "gemini-old": "OLD", "gemini-4-neon-medium": "MED" },
+    reroutes: { "gemini-old": family }, experiences: {}, userTier: "",
+    variantModels: { [family]: { medium: `${family}-medium`, high: `${family}-high` } },
+    models: { [family]: { ...seedModels()[model], id: family } },
+  } }))
+  const loader = await plugin({ prefer: false }).load()
+  for (const [id, level, wanted] of [["gemini-old", "", "high"], [family, "medium", "medium"], [family, "minimal", "high"], [`${family}-medium`, "", "medium"]]) {
+    const payload = level ? { ...input, generation_config: { thinking_config: { thinking_level: level } } } : input
+    const response = await loader.fetch(target(id), post(payload, level ? { "x-magpie-effort": "high" } : {}))
+    await response.text()
+    expect(response.headers.get("x-magpie-sent-model")).toBe(`${family}-${wanted}`)
+    const { request } = JSON.parse(hits.at(-1)!.body)
+    if (level) expect(request.generationConfig.thinkingConfig.thinkingLevel).toBe(wanted.toUpperCase())
+    expect(request.labels?.model_enum).toBe(wanted === "medium" ? "MED" : undefined)
+  }
+})
+
+test("cached family search veto and tiered capability checks run before authorization traffic", async () => {
+  const family = "gemini-example"
+  const tiered = "gemini-flash"
+  const template = seedModels()[model]
+  await updateState(directory, account, () => ({ model: {
+    source: "ccpa", fetchedAt: now, modelEnums: {}, reroutes: {}, experiences: {}, userTier: "",
+    searchDisabled: [`${family}-high`],
+    variantModels: { [family]: { low: `${family}-low`, high: `${family}-high` }, [tiered]: { tiered: `${tiered}-tiered` } },
+    models: { [family]: { ...template, id: family, searches: false }, [tiered]: { ...template, id: tiered } },
+  } }))
+  const loader = await plugin({ prefer: false }).load()
+  const search = { ...input, tools: [{ google_search: {} }] }
+  for (const id of [family, `${family}-high`]) expect((await loader.fetch(target(id), post(search))).status).toBe(400)
+  expect((await loader.fetch(target(tiered), post(input, { "x-magpie-effort": "max" }))).status).toBe(400)
+  expect(hits).toHaveLength(0)
+  expect((await loader.fetch(target(family), post(search, { "x-magpie-effort": "low" }))).status).toBe(200)
+  expect(JSON.parse(hits.at(-1)!.body).model).toBe(`${family}-low`)
+  expect((await loader.fetch(target(tiered), post(input, { "x-magpie-effort": "high" }))).status).toBe(200)
+  expect(JSON.parse(hits.at(-1)!.body).model).toBe(`${tiered}-tiered`)
+})
+
+test("count and stream share Gemini selection, without injecting thinking on an omitted level", async () => {
+  const family = "gemini-4-neon"
+  await updateState(directory, account, () => ({ model: {
+    source: "ccpa", fetchedAt: now, modelEnums: {}, reroutes: {}, experiences: {}, userTier: "",
+    variantModels: { [family]: { low: `${family}-low`, high: `${family}-high` } },
+    outputLimits: { [`${family}-low`]: 1000, [`${family}-high`]: 2000 },
+    models: { [family]: { ...seedModels()[model], id: family } },
+  } }))
+  const loader = await plugin({ prefer: false }).load()
+  await (await loader.fetch(target(family, "countTokens"), post({ generateContentRequest: input }))).text()
+  const count = JSON.parse(hits.at(-1)!.body).request
+  expect(count.model).toBe(`models/${family}-high`)
+  expect(count.generationConfig).toBeUndefined()
+  const payload = { ...input, generationConfig: { thinkingConfig: { thinkingLevel: "LOW" }, maxOutputTokens: 3000 } }
+  await (await loader.fetch(target(family, "streamGenerateContent"), post(payload))).text()
+  expect(JSON.parse(hits.at(-1)!.body)).toMatchObject({ model: `${family}-low`, request: { generationConfig: { maxOutputTokens: 1000 } } })
+})
