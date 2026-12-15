@@ -5,6 +5,7 @@ import path from "path";
 // src/constants.ts
 var PROVIDER_ID = "agy-cpa";
 var PROVIDER_NAME = "Antigravity (Code Assist API)";
+var PACKAGE_VERSION = "0.1.8";
 var STATE_DIR = "agy-cpa-state";
 var AICODE_SCOPE = "https://www.googleapis.com/auth/aicode";
 var SCOPES = [
@@ -43,7 +44,7 @@ var SIGNATURE_CACHE_MAX = 512;
 var SIGNATURE_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 
 // src/deps.ts
-var defaultUserAgent = `magpie-agy-api-auth (compatible with Antigravity Hub ${DEFAULT_UA_VERSION}; cl=${DEFAULT_UA_CL})`;
+var defaultUserAgent = `magpie-agy-api-auth/${PACKAGE_VERSION} (compatible with Antigravity Hub ${DEFAULT_UA_VERSION}; cl=${DEFAULT_UA_CL})`;
 function userAgentOf(override) {
   const custom = override?.trim();
   return custom && !/[\x00-\x1f\x7f]/.test(custom) ? custom : defaultUserAgent;

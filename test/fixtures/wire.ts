@@ -24,7 +24,7 @@ export async function captureUpstreamRequests() {
       }
       body = Object.fromEntries(form)
     }
-    requests.push({ scenario, method: request.method, path, headers, body })
+    requests.push({ scenario, method: request.method, path: path + new URL(request.url).search, headers, body })
     if (path.endsWith(":generateContent")) return Response.json({ candidates: [{ content: { role: "model", parts: [{ text: "Synthetic reply" }] }, finishReason: "STOP" }] })
     if (path.endsWith(":countTokens")) return Response.json({ totalTokens: 7 })
     return fixture.reply(path)
@@ -56,6 +56,10 @@ export async function captureUpstreamRequests() {
     fixture.deps.useAICode = true
     scenario = "explicit-aicode-generation"
     await (await generate("generateContent")).text()
+    scenario = "default-ccpa-stream"
+    fixture.deps.useAICode = false
+    await (await generate("streamGenerateContent")).text()
+    fixture.deps.useAICode = true
     scenario = "count-tokens-with-aicode-enabled"
     await (await generate("countTokens")).text()
     scenario = "explicit-quota-refresh"
