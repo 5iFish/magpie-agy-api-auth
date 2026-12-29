@@ -105,7 +105,6 @@ export async function requestJSON(
   try {
     const headers = new Headers(init.headers)
     if (service !== "Token endpoint") {
-      headers.set("Accept", "application/json")
       headers.set("User-Agent", deps.userAgent)
     }
     response = await deps.fetch(url, { ...init, headers, redirect: "manual", signal })

@@ -1,4 +1,6 @@
 import { CCPA_API_VERSION } from "../../src/constants"
+import { loadCodeAssist, onboardUser } from "../../src/auth/oauth"
+import { refreshTokensForMetadata } from "../../src/auth/token"
 import { userAgentOf } from "../../src/deps"
 import { seedModels } from "../../src/models/seed"
 import { createPlugin } from "../../src/plugin"
@@ -8,9 +10,10 @@ import { accountId, provider, quotaFixture, start } from "./quota"
 export async function captureUpstreamRequests() {
   const fixture = await quotaFixture({ useAICode: false })
   fixture.deps.userAgent = userAgentOf()
-  fixture.setAuth({ expires: 0, metadata: { paidTier: "g1-pro-tier" } })
+  fixture.setAuth({ expires: 0, metadata: { paidTier: "g1-pro-tier", oauth_client: "unified" } })
   let scenario = ""
-  const requests: { scenario: string; method: string; path: string; headers: Record<string, string>; body: unknown }[] = []
+  const requests: { scenario: string; method: string; path: string; upstreamHost: string; headers: Record<string, string>; body: unknown }[] = []
+  const targetHosts: string[] = []
   fixture.handle(async (request, path) => {
     const headers = Object.fromEntries(request.headers)
     if (headers.authorization) headers.authorization = "Bearer (synthetic token redacted)"
@@ -24,11 +27,29 @@ export async function captureUpstreamRequests() {
       }
       body = Object.fromEntries(form)
     }
-    requests.push({ scenario, method: request.method, path: path + new URL(request.url).search, headers, body })
+    requests.push({ scenario, method: request.method, path: path + new URL(request.url).search, upstreamHost: targetHosts.shift() ?? new URL(request.url).hostname, headers, body })
     if (path.endsWith(":generateContent")) return Response.json({ candidates: [{ content: { role: "model", parts: [{ text: "Synthetic reply" }] }, finishReason: "STOP" }] })
     if (path.endsWith(":countTokens")) return Response.json({ totalTokens: 7 })
+    if (path.endsWith(":loadCodeAssist")) return Response.json({ cloudaicompanionProject: "test-quota-project", paidTier: { id: "g1-pro-tier" } })
+    if (path.endsWith(":onboardUser")) return Response.json({ done: true, response: { cloudaicompanionProject: "onboarded-project" } })
     return fixture.reply(path)
   })
+  const loopbackOrigin = new URL(fixture.deps.tokenURL).origin
+  const loopbackFetch = fixture.deps.fetch
+  fixture.deps = {
+    ...fixture.deps,
+    ccpaBase: "https://daily-cloudcode-pa.googleapis.com",
+    aicodeBase: "https://aicode.googleapis.com",
+    tokenURL: "https://oauth2.googleapis.com/token",
+    fetch: (input, init) => {
+      const url = new URL(String(input))
+      if (["daily-cloudcode-pa.googleapis.com", "aicode.googleapis.com", "oauth2.googleapis.com"].includes(url.hostname)) {
+        targetHosts.push(url.hostname)
+        return loopbackFetch(`${loopbackOrigin}${url.pathname}${url.search}`, init)
+      }
+      return loopbackFetch(input, init)
+    },
+  }
   const template = Object.values(seedModels())[0]
   await updateState(fixture.directory, accountId, () => ({ model: {
     project: "test-quota-project",
@@ -48,20 +69,43 @@ export async function captureUpstreamRequests() {
     generationConfig: { maxOutputTokens: 8192 },
   }
   const generate = (action: string) => loader.fetch(`https://gateway.invalid/models/claude-fixture:${action}`, {
-    method: "POST", headers: { "x-magpie-session": "synthetic-session" }, body: JSON.stringify(body),
+    method: "POST", headers: { ["x" + "-magpie-session"]: "synthetic-session" }, body: JSON.stringify(body),
   })
   try {
+    scenario = "oauth-refresh"
+    await refreshTokensForMetadata(fixture.deps, "dummy-refresh", { oauth_client: "unified" }, { scope: [
+      "https://www.googleapis.com/auth/cloud-platform", "https://www.googleapis.com/auth/userinfo.email",
+      "https://www.googleapis.com/auth/userinfo.profile", "https://www.googleapis.com/auth/aicode",
+      "https://www.googleapis.com/auth/cclog", "https://www.googleapis.com/auth/experimentsandconfigs",
+    ].join(" ") })
+    fixture.setAuth({ access: "dummy-broad", expires: start + 3_600_000 })
     scenario = "default-ccpa-generation"
     await (await generate("generateContent")).text()
     fixture.deps.useAICode = true
     scenario = "explicit-aicode-generation"
     await (await generate("generateContent")).text()
+    scenario = "explicit-aicode-stream"
+    await (await generate("streamGenerateContent")).text()
     scenario = "default-ccpa-stream"
     fixture.deps.useAICode = false
     await (await generate("streamGenerateContent")).text()
+    scenario = "claude56-structured-schema"
+    const structured = { ...body,
+      generationConfig: { maxOutputTokens: 8192, responseMimeType: "application/json", responseJsonSchema: {
+        type: "object", properties: { answer: { type: "string" } }, required: ["answer"],
+      } },
+      toolConfig: { functionCallingConfig: { mode: "VALIDATED" } },
+    }
+    await (await loader.fetch("https://gateway.invalid/models/claude-sonnet-5-6:generateContent", {
+      method: "POST", headers: { ["x" + "-magpie-session"]: "synthetic-schema-session" }, body: JSON.stringify(structured),
+    })).text()
     fixture.deps.useAICode = true
     scenario = "count-tokens-with-aicode-enabled"
     await (await generate("countTokens")).text()
+    scenario = "load-code-assist"
+    await loadCodeAssist(fixture.deps, "dummy-access", undefined, undefined, { oauth_client: "unified" })
+    scenario = "onboard-user"
+    await onboardUser(fixture.deps, "dummy-access", "fixture-tier", undefined, { oauth_client: "unified" })
     scenario = "explicit-quota-refresh"
     await hooks.auth.action(fixture.getAuth, provider, { id: "refresh-quota" })
     await hooks.auth.usage(fixture.getAuth, provider)

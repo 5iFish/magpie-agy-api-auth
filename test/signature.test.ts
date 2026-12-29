@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test"
 import { SIGNATURE_CACHE_MAX, SIGNATURE_CACHE_TTL_MS } from "../src/constants"
 import { createSignatureCache, createSignatureReplay, scrubSignatures, SKIP_THOUGHT_SIGNATURE } from "../src/protocol/signature"
+import { CPA_V8140_BASELINE as baseline } from "./fixtures/cpa-v8140-baseline"
 
 test("signature cache is opaque, scoped, expiring and explicitly forgettable", () => {
   let time = 0
@@ -22,21 +23,21 @@ test("server-side tool signatures never attach to functionCall replay and mismat
   const context = { accountKey: "account:login-1", model: "gemini-3-pro" }
   const response = replay.createResponseObserver(signedScope, context)
   response.observe(modelResponse([
-    { functionCall: { id: "function-1", name: "lookup", args: { query: "q" } }, thoughtSignature: "function-signature" },
-    { toolCall: { id: "server-1", name: "google_search" }, thoughtSignature: "server-tool-signature" },
+    { functionCall: baseline.replay.functionCall, thoughtSignature: baseline.replay.functionSignature },
+    { toolCall: baseline.replay.serverToolCall, thoughtSignature: baseline.replay.serverToolSignature },
   ]))
   response.finalize(true)
   const request = modelHistory([
-    { functionCall: { id: "function-1", name: "lookup", args: { query: "q" } } },
-    { toolCall: { id: "server-1", name: "google_search" }, thoughtSignature: "server-tool-signature" },
+    { functionCall: baseline.replay.functionCall },
+    { toolCall: baseline.replay.serverToolCall, thoughtSignature: baseline.replay.serverToolSignature },
   ])
   expect(replay.apply(request, signedScope, context)).toEqual(modelHistory([
-    { functionCall: { id: "function-1", name: "lookup", args: { query: "q" } }, thoughtSignature: "function-signature" },
+    { functionCall: baseline.replay.functionCall, thoughtSignature: baseline.replay.functionSignature },
     { toolCall: { id: "server-1", name: "google_search" } },
   ]))
   replay.invalidate(signedScope, context)
   expect(replay.apply(request, signedScope, context)).toEqual(modelHistory([
-    { functionCall: { id: "function-1", name: "lookup", args: { query: "q" } }, thoughtSignature: SKIP_THOUGHT_SIGNATURE },
+    { functionCall: baseline.replay.functionCall, thoughtSignature: baseline.replay.fallbackSignature },
     { toolCall: { id: "server-1", name: "google_search" } },
   ]))
 })
