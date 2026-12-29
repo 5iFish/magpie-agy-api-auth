@@ -8,6 +8,7 @@ export interface UsageWindow {
   used: number | null
   resetsAt?: string
   span?: number
+  model?: string
   models?: string[]
   family?: string
   pool?: string
@@ -125,7 +126,7 @@ export function snapshotFromStatus(quota: QuotaStatus, now: number): QuotaSnapsh
     const models = bucket.modelIds?.length ? bucket.modelIds : bucket.modelId ? [bucket.modelId] : []
     return {
       name: bucket.displayName || bucket.modelId || "Quota", used: usedPercent(bucket.remainingFraction), resetsAt: bucket.resetTime,
-      span: 0, models, family, pool: poolForFamily(family),
+      span: 0, model: bucket.modelId, models, family, pool: poolForFamily(family),
     }
   })
   const hasModelBuckets = windows.length > 0
@@ -222,8 +223,11 @@ export function usageFromSnapshot(snapshot: QuotaSnapshot | undefined, opts: Usa
   if (!snapshot) return { ...base, ...withActions(actions), windows: [reading(showManualRefresh ? "Not read yet — press “Refresh quota”" : "Not read yet")] }
 
   const available = opts.creditsFallback && freshCreditUsability(snapshot, opts.now) === true
-  const windows: UsageWindow[] = snapshot.windows.map(({ credits: _credits, ...window }) =>
-    available && window.used !== null && window.used >= 100 ? { ...window, credits: true } : window)
+  const windows: UsageWindow[] = snapshot.windows.map(({ credits: _credits, ...window }) => {
+    const model = window.model || window.models[0]
+    const reported = model ? { ...window, model } : window
+    return available && reported.used !== null && reported.used >= 100 ? { ...reported, credits: true } : reported
+  })
   if (windows.some((window) => window.credits)) {
     const balance = snapshot.creditAmount
     windows.push({ name: "AI Credits", used: null, aside: true, display: `${balance} credits`, balance, unit: "credits" })

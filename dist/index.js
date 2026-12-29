@@ -859,7 +859,7 @@ function projectQuotaWindow(value) {
   const window = asRecord2(value);
   if (!window)
     return;
-  const { name, resetsAt, family, pool, aside, credits, display, balance, unit } = window;
+  const { name, resetsAt, model, family, pool, aside, credits, display, balance, unit } = window;
   const used = window.used === null ? null : asFiniteNumber(window.used);
   const span = asFiniteNumber(window.span);
   const models = asStringArray(window.models);
@@ -873,6 +873,7 @@ function projectQuotaWindow(value) {
     models,
     family,
     pool,
+    model: asString(model),
     aside: typeof aside === "boolean" ? aside : undefined,
     credits: typeof credits === "boolean" ? credits : undefined,
     display: asString(display),
@@ -4639,6 +4640,7 @@ function snapshotFromStatus(quota, now) {
       used: usedPercent(bucket.remainingFraction),
       resetsAt: bucket.resetTime,
       span: 0,
+      model: bucket.modelId,
       models,
       family,
       pool: poolForFamily(family)
@@ -4744,7 +4746,11 @@ function usageFromSnapshot(snapshot, opts) {
   if (!snapshot)
     return { ...base, ...withActions(actions), windows: [reading(showManualRefresh ? "Not read yet \u2014 press \u201CRefresh quota\u201D" : "Not read yet")] };
   const available = opts.creditsFallback && freshCreditUsability(snapshot, opts.now) === true;
-  const windows = snapshot.windows.map(({ credits: _credits, ...window }) => available && window.used !== null && window.used >= 100 ? { ...window, credits: true } : window);
+  const windows = snapshot.windows.map(({ credits: _credits, ...window }) => {
+    const model = window.model || window.models[0];
+    const reported = model ? { ...window, model } : window;
+    return available && reported.used !== null && reported.used >= 100 ? { ...reported, credits: true } : reported;
+  });
   if (windows.some((window) => window.credits)) {
     const balance = snapshot.creditAmount;
     windows.push({ name: "AI Credits", used: null, aside: true, display: `${balance} credits`, balance, unit: "credits" });

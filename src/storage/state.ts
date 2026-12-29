@@ -42,6 +42,7 @@ export interface QuotaWindowState {
   used: number | null
   resetsAt: string
   span: number
+  model?: string
   models: string[]
   family: string
   pool: string
@@ -423,7 +424,7 @@ function projectModelCache(model: ModelCache | undefined): ModelCache | undefine
 function projectQuotaWindow(value: unknown): QuotaWindowState | undefined {
   const window = asRecord(value)
   if (!window) return undefined
-  const { name, resetsAt, family, pool, aside, credits, display, balance, unit } = window
+  const { name, resetsAt, model, family, pool, aside, credits, display, balance, unit } = window
   const used = window.used === null ? null : asFiniteNumber(window.used)
   const span = asFiniteNumber(window.span)
   const models = asStringArray(window.models)
@@ -434,6 +435,7 @@ function projectQuotaWindow(value: unknown): QuotaWindowState | undefined {
 
   return {
     name, used, resetsAt, span, models, family, pool,
+    model: asString(model),
     aside: typeof aside === "boolean" ? aside : undefined,
     credits: typeof credits === "boolean" ? credits : undefined,
     display: asString(display),

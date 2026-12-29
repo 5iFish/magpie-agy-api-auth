@@ -222,9 +222,9 @@ test("CCPA quota parses live retrieveUserQuota + retrieveUserQuotaSummary, colla
   expect(snapshot.plan).toBe("")
   expect(formatPlanTier("g1-pro-tier")).toBe("Google AI Pro")
   expect(snapshot.windows).toMatchObject([
-    { name: "claude-opus-5-5", used: 0, family: "Claude", pool: "Claude & GPT", models: ["claude-opus-5-5", "claude-opus-5-5-high", "claude-opus-5-5-low"] },
-    { name: "gemini-4-carbon", used: 71.9, family: "Gemini", pool: "Gemini", models: ["gemini-4-carbon", "gemini-4-carbon-high", "gemini-4-carbon-low"] },
-    { name: "gemini-3.8-flash", used: 100, family: "Gemini", pool: "Gemini", models: ["gemini-3.8-flash"] },
+    { name: "claude-opus-5-5", used: 0, model: "claude-opus-5-5", family: "Claude", pool: "Claude & GPT", models: ["claude-opus-5-5", "claude-opus-5-5-high", "claude-opus-5-5-low"] },
+    { name: "gemini-4-carbon", used: 71.9, model: "gemini-4-carbon", family: "Gemini", pool: "Gemini", models: ["gemini-4-carbon", "gemini-4-carbon-high", "gemini-4-carbon-low"] },
+    { name: "gemini-3.8-flash", used: 100, model: "gemini-3.8-flash", family: "Gemini", pool: "Gemini", models: ["gemini-3.8-flash"] },
     { name: "7 days", used: 69.9, span: 604_800, pool: "Gemini", aside: true },
     { name: "5 hours", used: 71.9, span: 18_000, pool: "Gemini", aside: true },
     { name: "7 days", used: 0, span: 604_800, pool: "Claude & GPT", aside: true },

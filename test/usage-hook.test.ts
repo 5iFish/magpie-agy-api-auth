@@ -119,7 +119,7 @@ test("a cached snapshot maps buckets to windows and summarizes eligible resets",
     bankedReset("ineligible", { claimable: false }),
   ] }))
   const answer = await fixture.hooks().usage(fixture.getAuth, provider)
-  expect(answer.windows[0]).toMatchObject({ used: 75, resetsAt: resetTime, family: "Gemini" })
+  expect(answer.windows[0]).toMatchObject({ used: 75, resetsAt: resetTime, model: "gemini-test", family: "Gemini" })
   expect(answer.resets).toMatchObject({ count: 3, until: resetTime, each: [{ until: resetTime, window: "fiveHour" }, { until: "2026-12-10T00:00:00Z", window: "fiveHour" }] })
   expect(answer.actions?.[0]).toMatchObject({ id: "reset", confirm: expect.stringContaining(accountId) })
   expect(answer.actions?.some(({ id }) => id === "refresh-quota")).toBe(false)
@@ -277,13 +277,14 @@ test("default CCPA quota mode reads real retrieveUserQuota + retrieveUserQuotaSu
     expect(answer.error).toBeUndefined()
     expect(answer.plan).toBe("Google AI Pro")
     expect(answer.windows).toMatchObject([
-      { name: "gemini-4-carbon", used: 72, family: "Gemini", pool: "Gemini" },
-      { name: "claude-opus-5-5", used: 0, family: "Claude", pool: "Claude & GPT" },
+      { name: "gemini-4-carbon", used: 72, model: "gemini-4-carbon", family: "Gemini", pool: "Gemini" },
+      { name: "claude-opus-5-5", used: 0, model: "claude-opus-5-5", family: "Claude", pool: "Claude & GPT" },
       { name: "7 days", used: 70, span: 604_800, pool: "Gemini", aside: true },
       { name: "5 hours", used: 72, span: 18_000, pool: "Gemini", aside: true },
       { name: "7 days", used: 0, span: 604_800, pool: "Claude & GPT", aside: true },
       { name: "5 hours", used: 0, span: 18_000, pool: "Claude & GPT", aside: true },
     ])
+    expect((await readState(ccpa.directory, accountId)).quota?.windows[0].model).toBe("gemini-4-carbon")
     expect(ccpa.hits).toEqual([ccpaQuotaPath, ccpaSummaryPath])
   } finally {
     await ccpa.dispose()
