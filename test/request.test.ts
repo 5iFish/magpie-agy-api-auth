@@ -163,6 +163,22 @@ test("system text is normalized without rewriting its wording or explicit safety
   expect(multi).toEqual({ parts: [{ text: "first" }, { text: "" }, { text: " second\n" }] })
 })
 
+test("systemInstruction keeps JSON.stringify wire semantics for literal HTML and Claude 5.6 downgrades schemas", () => {
+  const frame = frameCCPA({ ...input, model: "claude-opus-5-6", gemini: {
+    systemInstruction: { parts: [{ text: "<identity> A & B </identity>" }, { text: "<rules> x < y </rules>" }] },
+    tools: [{ functionDeclarations: [{ name: "lookup" }] }],
+    toolConfig: { functionCallingConfig: { mode: "VALIDATED", allowedFunctionNames: ["lookup"] } },
+    generationConfig: { responseMimeType: "application/json", responseJsonSchema: { type: "object", properties: { answer: { type: "string" } } } },
+  } }).body
+  const wire = JSON.stringify(frame)
+  expect(wire).toContain("<identity> A & B </identity>\\n\\n<rules> x < y </rules>")
+  expect(wire).not.toContain("\\u003c")
+  expect(frame.request.generationConfig.responseJsonSchema).toBeUndefined()
+  expect(frame.request.generationConfig.responseMimeType).toBeUndefined()
+  expect(frame.request.toolConfig.functionCallingConfig.mode).toBe("AUTO")
+  expect((frame.request.systemInstruction.parts.at(-1) as { text: string }).text).toContain('"properties"')
+})
+
 test("exported normalization prepares routing and schema cleanup without changing caller data", () => {
   const normalize = requestProtocol.normalizeGeminiRequest
   expect(normalize).toBeTypeOf("function")

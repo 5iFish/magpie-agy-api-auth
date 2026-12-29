@@ -108,6 +108,22 @@ test("reroutes normalize model names and stop on cycles or self references", () 
   expect(resolveReroute({ reroutes: {} }, "constructor")).toBe("constructor")
 })
 
+test("deprecated aliases inherit only an available target grant", () => {
+  const target = catalogFromCCPA({
+    entries: { target: { ...ccpaEntry, displayName: "Target" } }, webSearchModelIds: [],
+    reroutes: { legacy: "target", unavailable: "hidden" },
+  })
+  expect(target.target.former).toEqual(["legacy"])
+  expect(target.legacy).toBeUndefined()
+
+  const blocked = catalogFromCCPA({
+    entries: { hidden: { ...ccpaEntry, unavailable: true } }, webSearchModelIds: [],
+    reroutes: { unavailable: "hidden" },
+  })
+  expect(blocked.hidden).toBeUndefined()
+  expect(blocked.unavailable).toBeUndefined()
+})
+
 test("seeds are reasoning models with the Google SDK and do not share mutable defaults", () => {
   const models = seedModels()
   expect(Object.keys(models)).toEqual(["gemini-4-carbon", "gemini-4-hydrogen"])

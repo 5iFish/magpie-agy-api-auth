@@ -8,6 +8,8 @@ import {
   DEFAULT_UA_VERSION,
   OAUTH_CLIENT_ID,
   OAUTH_CLIENT_SECRET,
+  UNIFIED_OAUTH_CLIENT_ID,
+  UNIFIED_OAUTH_CLIENT_SECRET,
   STATE_DIR,
   TOKEN_ENDPOINT,
   USERINFO_ENDPOINT,
@@ -20,6 +22,8 @@ export interface Deps {
   now: () => number
   oauthClientId: string
   oauthClientSecret: string
+  unifiedOAuthClientId?: string
+  unifiedOAuthClientSecret?: string
   tokenURL: string
   authURL: string
   userInfoURL: string
@@ -57,6 +61,8 @@ export function defaultDeps(directory: string): Deps {
     now: Date.now,
     oauthClientId,
     oauthClientSecret,
+    unifiedOAuthClientId: UNIFIED_OAUTH_CLIENT_ID,
+    unifiedOAuthClientSecret: UNIFIED_OAUTH_CLIENT_SECRET,
     tokenURL: TOKEN_ENDPOINT,
     authURL: AUTH_ENDPOINT,
     userInfoURL: USERINFO_ENDPOINT,

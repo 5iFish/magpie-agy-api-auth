@@ -17,6 +17,19 @@ var SCOPES = [
 ];
 var OAUTH_CLIENT_ID = "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com";
 var OAUTH_CLIENT_SECRET = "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";
+var UNIFIED_OAUTH_CLIENT_ID = "884354919052-36trc1jjb3tguiac32ov6cod268c5blh.apps.googleusercontent.com";
+var UNIFIED_OAUTH_CLIENT_SECRET = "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";
+var FLEXIBLE_API_SCOPE = "https://www.googleapis.com/auth/flexible-api";
+var UNIFIED_BUSINESS_SCOPES = [
+  "https://www.googleapis.com/auth/cloud-platform",
+  "https://www.googleapis.com/auth/userinfo.email",
+  "https://www.googleapis.com/auth/userinfo.profile",
+  "https://www.googleapis.com/auth/cclog",
+  "https://www.googleapis.com/auth/experimentsandconfigs"
+];
+var OAUTH_CLIENT_METADATA_KEY = "oauth_client";
+var ACCOUNT_TRACK_HEADER = "X-Aicode-Account-Track";
+var ACCOUNT_TRACK_CONSUMER = "consumer";
 var OAUTH_CALLBACK_PORT = 51121;
 var OAUTH_CALLBACK_PATH = "/oauth-callback";
 var TOKEN_ENDPOINT = "https://oauth2.googleapis.com/token";
@@ -62,6 +75,8 @@ function defaultDeps(directory) {
     now: Date.now,
     oauthClientId,
     oauthClientSecret,
+    unifiedOAuthClientId: UNIFIED_OAUTH_CLIENT_ID,
+    unifiedOAuthClientSecret: UNIFIED_OAUTH_CLIENT_SECRET,
     tokenURL: TOKEN_ENDPOINT,
     authURL: AUTH_ENDPOINT,
     userInfoURL: USERINFO_ENDPOINT,
@@ -234,7 +249,7 @@ function accountStopReason(status, body) {
     return;
   const payload = parseErrorBody(body);
   const { typedReasons } = errorFields(payload);
-  const reason = [...ACCOUNT_STOP_REASONS].find((reason2) => typedReasons.includes(reason2));
+  const reason = [...ACCOUNT_STOP_REASONS].find((reason) => typedReasons.includes(reason));
   if (reason)
     return reason;
   if (status !== 403)
@@ -771,8 +786,8 @@ function projectStringMap(value) {
   return Object.fromEntries(Object.entries(asRecord2(value) ?? {}).filter((entry) => typeof entry[1] === "string" && !auxiliaryCredentialKeys.has(normalizeMapKey(entry[0]))));
 }
 function projectRecords(value, project) {
-  return Object.fromEntries(Object.entries(asRecord2(value) ?? {}).flatMap(([key, value2]) => {
-    const entry = asRecord2(value2);
+  return Object.fromEntries(Object.entries(asRecord2(value) ?? {}).flatMap(([key, value]) => {
+    const entry = asRecord2(value);
     const projected = entry && project(entry);
     return projected === undefined ? [] : [[key, projected]];
   }));
@@ -977,14 +992,31 @@ class OAuthRequestError extends Error {
   status;
   stopReason;
   terminalGrant;
-  constructor(kind, message, status, stopReason, terminalGrant = false) {
+  responseCode;
+  constructor(kind, message, status, stopReason, terminalGrant = false, responseCode) {
     super(message);
     this.kind = kind;
     this.status = status;
     this.stopReason = stopReason;
     this.terminalGrant = terminalGrant;
+    this.responseCode = responseCode;
     this.name = "OAuthRequestError";
   }
+}
+function responseCodeOf(data) {
+  const error = asRecord3(data?.error) ?? asRecord3(asRecord3(data?.response)?.error);
+  const rawCode = error?.code;
+  if (typeof rawCode === "number" && Number.isInteger(rawCode)) {
+    return { 3: 400, 5: 404, 7: 403, 8: 429, 12: 501, 13: 500, 14: 503, 16: 401 }[rawCode] ?? rawCode;
+  }
+  const status = asText2(error?.status).toUpperCase();
+  if (status === "NOT_FOUND")
+    return 404;
+  if (status === "METHOD_NOT_ALLOWED")
+    return 405;
+  if (status === "UNIMPLEMENTED")
+    return 501;
+  return;
 }
 function authFailure(error, fallback) {
   return { type: "failed", error: error instanceof OAuthRequestError ? error.message : fallback };
@@ -1010,12 +1042,21 @@ function requestError(service, status, code, data) {
   const stopReason = accountStopReason(status, body);
   const reasons = errorInfoReasons(body);
   const scopeReason = reasons.includes("ACCESS_TOKEN_SCOPE_INSUFFICIENT");
+  const unifiedScopeRefusal = [
+    "org_internal",
+    "access_denied",
+    "policy_enforced",
+    "restricted_client",
+    "access_not_configured",
+    "admin_policy_enforced",
+    "insufficient_scope_authorize"
+  ].includes(String(code).toLowerCase());
   const policy = reasons.some((reason) => STRICT_DENIAL_REASONS.has(reason) && reason !== "INSUFFICIENT_SCOPE");
   const scope = !stopReason && !policy && (scopeReason || code === "invalid_scope" || code === "insufficient_scope");
   const transient = !stopReason && !scope && (status === 408 || status === 429 || status >= 500);
-  const kind = stopReason ? "denied" : scope ? "scope" : transient ? "transient" : service === "Token endpoint" && code === "invalid_grant" ? "invalid_grant" : service === "Token endpoint" && (code === "invalid_client" || code === "unauthorized_client" || status === 401) ? "client" : "denied";
+  const kind = stopReason ? "denied" : !policy && [400, 403].includes(status) && unifiedScopeRefusal ? "unified_scope" : scope ? "scope" : transient ? "transient" : service === "Token endpoint" && code === "invalid_grant" ? "invalid_grant" : service === "Token endpoint" && (code === "invalid_client" || code === "unauthorized_client" || status === 401) ? "client" : "denied";
   const message = stopReason ? `${service} refused the account.` : scope ? `${service} refused the requested OAuth scope.` : transient ? `${service} is temporarily unavailable.` : service === "Token endpoint" && code === "invalid_grant" ? "The OAuth grant was rejected by the configured client." : service === "Token endpoint" && (code === "invalid_client" || code === "unauthorized_client" || status === 401) ? "The configured OAuth client was not accepted." : `${service} denied the request.`;
-  return new OAuthRequestError(kind, message, status, stopReason);
+  return new OAuthRequestError(kind, message, status, stopReason, false, responseCodeOf(data));
 }
 function terminalGrant(status, data) {
   if (![400, 401, 403].includes(status) || typeof data?.error !== "string")
@@ -1073,13 +1114,17 @@ async function requestJSON(deps, service, url, init, signal) {
 }
 async function requestToken(deps, grant, signal) {
   requireActive2(signal);
-  const form = new URLSearchParams({ client_id: requireClientId(deps), grant_type: grant.type });
-  if (deps.oauthClientSecret)
-    form.set("client_secret", deps.oauthClientSecret);
+  const clientId = grant.clientId?.trim() || requireClientId(deps);
+  const clientSecret = grant.clientSecret ?? deps.oauthClientSecret;
+  const form = new URLSearchParams({ client_id: clientId, grant_type: grant.type });
+  if (clientSecret)
+    form.set("client_secret", clientSecret);
   if (grant.type === "authorization_code") {
     form.set("code", grant.code);
     form.set("redirect_uri", grant.redirectURI);
     form.set("code_verifier", grant.verifier);
+    if (grant.scope)
+      form.set("scope", grant.scope);
   } else {
     if (!grant.refreshToken.trim() || grant.refreshToken.includes("|")) {
       throw new OAuthRequestError("invalid_grant", "A raw OAuth refresh token is required.");
@@ -1093,7 +1138,12 @@ async function requestToken(deps, grant, signal) {
     method: "POST",
     headers: { "Content-Type": "application/x-www-form-urlencoded", ...grant.type === "refresh_token" && grant.scope ? { "User-Agent": deps.userAgent } : {} },
     body: form.toString()
-  }, signal);
+  }, signal).catch((error) => {
+    if (error instanceof OAuthRequestError && error.kind === "unified_scope" && grant.oauthClient !== "unified") {
+      throw new OAuthRequestError("denied", "Token endpoint denied the request.", error.status);
+    }
+    throw error;
+  });
   const access = asText2(data.access_token);
   const refresh = asText2(data.refresh_token) || (grant.type === "refresh_token" ? grant.refreshToken : "");
   const lifetime = typeof data.expires_in === "number" ? data.expires_in : Number(asText2(data.expires_in));
@@ -1105,10 +1155,17 @@ async function requestToken(deps, grant, signal) {
   if (!access || !refresh || refresh.includes("|") || !Number.isFinite(expires) || expires <= started) {
     throw new OAuthRequestError("invalid_response", "Token endpoint returned incomplete OAuth credentials.");
   }
-  return { access, refresh, expires, ...scope === undefined ? {} : { scope } };
+  const grantedScope = scope === undefined && grant.oauthClient === "unified" ? grant.scope : scope;
+  return { access, refresh, expires, ...grantedScope === undefined ? {} : { scope: grantedScope }, ...grant.oauthClient ? { oauthClient: grant.oauthClient } : {} };
 }
 function refreshTokens(deps, refreshToken, { signal, scope } = {}) {
   return requestToken(deps, { type: "refresh_token", refreshToken, scope }, signal);
+}
+function refreshTokensForMetadata(deps, refreshToken, metadata, { signal, scope } = {}) {
+  const unified = metadata?.oauth_client === "unified";
+  const clientId = unified ? deps.unifiedOAuthClientId : undefined;
+  const clientSecret = unified ? deps.unifiedOAuthClientSecret : undefined;
+  return requestToken(deps, { type: "refresh_token", refreshToken, scope, clientId, clientSecret, oauthClient: unified ? "unified" : undefined }, signal);
 }
 function splitRefresh(packed) {
   const separator = packed.indexOf("|");
@@ -1325,7 +1382,14 @@ function createTokenManager(deps, stateDir, withRenewal = (_key, work) => work()
     const acquisition = AbortSignal.timeout(30000);
     protectAccepted?.();
     const exchangeSignal = protectAccepted ? acquisition : AbortSignal.any([signal, acquisition]);
-    const result = await refreshTokens(deps, refreshToken, { signal: exchangeSignal, scope }).then((tokens) => ({ tokens }), (error) => ({ error }));
+    const metadata = before.metadata;
+    const unified = metadata?.oauth_client === "unified";
+    const requestedScope = scope ?? (unified ? metadata?.account_track === "business" || metadata?.aicode_scope_granted === false ? UNIFIED_BUSINESS_SCOPES.join(" ") : SCOPES.join(" ") : undefined);
+    const result = await refreshTokensForMetadata(deps, refreshToken, metadata, { signal: exchangeSignal, scope: requestedScope }).catch(async (error) => {
+      if (!unified || scope || !(error instanceof OAuthRequestError) || !["scope", "unified_scope"].includes(error.kind))
+        throw error;
+      return refreshTokensForMetadata(deps, refreshToken, metadata, { signal: exchangeSignal, scope: UNIFIED_BUSINESS_SCOPES.join(" ") });
+    }).then((tokens) => ({ tokens }), (error) => ({ error }));
     const committing = protectAccepted !== undefined;
     if (committing && "tokens" in result) {
       const { projectId } = splitRefresh(before.refresh);
@@ -1391,7 +1455,7 @@ function createTokenManager(deps, stateDir, withRenewal = (_key, work) => work()
       }
       if (login.pending) {
         const pending = login.pending;
-        const release2 = await enterCommit(key);
+        const release = await enterCommit(key);
         try {
           const latestAuth = await currentAuth(key, login, getAuth, signal);
           if (isDeepStrictEqual(latestAuth, pending.next)) {
@@ -1414,7 +1478,7 @@ function createTokenManager(deps, stateDir, withRenewal = (_key, work) => work()
           return pending.next.access;
         } finally {
           login.writing = undefined;
-          release2();
+          release();
         }
       }
       const { auth, tokens, submitted } = await exchange(key, login, getAuth, current, signal, undefined, () => {
@@ -1542,45 +1606,46 @@ function createTokenManager(deps, stateDir, withRenewal = (_key, work) => work()
       const active = login.aicodeFlight;
       if (active && !active.controller.signal.aborted)
         return waitFor(active, signal);
-      const flight = startFlight(async (signal2) => {
+      const flight = startFlight(async (signal) => {
         if (!login.resetCooldown) {
           const { aicodeCooldownUntil } = await readStateForNetwork(stateDir, key);
-          await currentAuth(key, login, getAuth, signal2);
+          await currentAuth(key, login, getAuth, signal);
           const cached = cachedScope(login, aicodeCooldownUntil);
           if (cached)
             return cached;
         }
         const broad = activeBroadFlight(login);
         if (broad)
-          await waitFor(broad, signal2);
-        requireActive2(signal2);
+          await waitFor(broad, signal);
+        requireActive2(signal);
         return withRenewal(key, async () => {
           if (login.resetCooldown) {
-            const current2 = await currentAuth(key, login, getAuth, signal2);
-            await setCooldown(key, login, getAuth, signal2, 0, current2.refresh);
+            const current = await currentAuth(key, login, getAuth, signal);
+            await setCooldown(key, login, getAuth, signal, 0, current.refresh);
             login.resetCooldown = false;
           }
           const { aicodeCooldownUntil } = await readStateForNetwork(stateDir, key);
-          const current = await currentAuth(key, login, getAuth, signal2);
+          const current = await currentAuth(key, login, getAuth, signal);
+          const unified = current.metadata?.oauth_client === "unified";
           const cached = cachedScope(login, aicodeCooldownUntil);
           if (cached)
             return cached;
-          const result = await exchange(key, login, getAuth, current, signal2, AICODE_SCOPE).catch(async (error) => {
-            if (!(error instanceof OAuthRequestError) || error.kind !== "scope" || error.stopReason)
+          const result = await exchange(key, login, getAuth, current, signal, AICODE_SCOPE).catch(async (error) => {
+            if (!(error instanceof OAuthRequestError) || error.kind !== "scope" && !(unified && error.kind === "unified_scope") || error.stopReason)
               throw error;
             const until = deps.now() + AICODE_SCOPE_COOLDOWN_MS;
-            await setCooldown(key, login, getAuth, signal2, until, current.refresh);
+            await setCooldown(key, login, getAuth, signal, until, current.refresh);
             return { until };
           });
           if ("until" in result)
             return { ok: false, reason: "scope-missing", until: result.until };
           const { tokens, started, submitted } = result;
-          requireCurrent(key, login, signal2, submitted);
+          requireCurrent(key, login, signal, submitted);
           requireUnexpired(tokens.expires, deps.now());
           if (tokens.scope !== AICODE_SCOPE) {
             const until = deps.now() + AICODE_SCOPE_COOLDOWN_MS;
-            await setCooldown(key, login, getAuth, signal2, until, submitted);
-            requireCurrent(key, login, signal2);
+            await setCooldown(key, login, getAuth, signal, until, submitted);
+            requireCurrent(key, login, signal);
             return { ok: false, reason: "scope-missing", until };
           }
           const expires = aicodeExpiresAt(started, tokens.expires);
@@ -1632,7 +1697,7 @@ function scopedHostAuth(client, accountID, legacy) {
   const accountPath = { path: { id: PROVIDER_ID } };
   const legacyFile = legacy && path4.resolve(stateFile(legacy.stateDir, accountID));
   const legacyKey = process.platform === "win32" ? legacyFile?.toLowerCase() : legacyFile;
-  const matches2 = (stored, expected) => stored !== undefined && hostAccountID(expected) === accountID && isDeepStrictEqual2({ ...stored, accountId: accountID }, { ...expected, accountId: accountID });
+  const matches = (stored, expected) => stored !== undefined && hostAccountID(expected) === accountID && isDeepStrictEqual2({ ...stored, accountId: accountID }, { ...expected, accountId: accountID });
   async function underHostLock(work) {
     if (typeof host?.set !== "function")
       throw new OAuthRequestError("denied", "The host does not support saving an OAuth login.");
@@ -1655,22 +1720,22 @@ function scopedHostAuth(client, accountID, legacy) {
   }
   const save = async (next, expected) => {
     const storeIfCurrent = async (stored) => {
-      if (!matches2(stored, expected) || hostAccountID(next) !== accountID)
+      if (!matches(stored, expected) || hostAccountID(next) !== accountID)
         return false;
       await host.set({ ...accountPath, body: next });
       return true;
     };
     const native = await underHostLock(storeIfCurrent);
     if (native)
-      return native.value && (await underHostLock(async (stored) => matches2(stored, next)))?.value === true;
+      return native.value && (await underHostLock(async (stored) => matches(stored, next)))?.value === true;
     const held = legacyRenewal.getStore();
     if (!held?.active || held.key !== legacyKey)
       throw new OAuthRequestError("denied", "A legacy OAuth write requires the account renewal lock.");
-    return await storeIfCurrent(await readLegacy()) && matches2(await readLegacy(), next);
+    return await storeIfCurrent(await readLegacy()) && matches(await readLegacy(), next);
   };
   return {
     async getAuth() {
-      const native = await underHostLock(async (auth2) => auth2);
+      const native = await underHostLock(async (auth) => auth);
       const auth = native ? native.value : await readLegacy();
       if (!auth)
         throw new OAuthRequestError("denied", "The requested account no longer has a matching OAuth login.");
@@ -2105,7 +2170,7 @@ function labelsOf(value) {
   const labels = asRecord3(value);
   if (!labels || Object.values(labels).some((entry) => typeof entry !== "string"))
     throw new TypeError("Agent labels must be an object of string values.");
-  return Object.fromEntries(Object.entries(labels).filter(([key]) => !key.includes(":") && !forbiddenLabels.has(key.trim().toLowerCase())).map(([key, value2]) => [key, value2.replaceAll(":", key === "subagent_type" ? "_" : "-")]));
+  return Object.fromEntries(Object.entries(labels).filter(([key]) => !key.includes(":") && !forbiddenLabels.has(key.trim().toLowerCase())).map(([key, value]) => [key, value.replaceAll(":", key === "subagent_type" ? "_" : "-")]));
 }
 function progress(contents) {
   let turns = 0;
@@ -2114,8 +2179,8 @@ function progress(contents) {
     const content = asRecord3(value);
     const model = content?.role === "model" || content?.role === "assistant";
     let generated = false;
-    for (const value2 of Array.isArray(content?.parts) ? content.parts : []) {
-      const part = asRecord3(value2);
+    for (const value of Array.isArray(content?.parts) ? content.parts : []) {
+      const part = asRecord3(value);
       if (asRecord3(part?.functionResponse) || asRecord3(part?.function_response))
         results++;
       else if (model)
@@ -2449,11 +2514,11 @@ var normalizeList = (normalize) => (value) => Array.isArray(value) ? value.map(n
 function normalizeSchema(value, depth = 0) {
   if (depth > 64)
     return value;
-  const child = (value2) => normalizeSchema(value2, depth + 1);
+  const child = (value) => normalizeSchema(value, depth + 1);
   return normalizeFields(value, ["minItems", "maxItems", "minLength", "maxLength", "minProperties", "maxProperties", "propertyOrdering"], {
-    properties: (value2) => {
-      const properties = asRecord3(value2);
-      return properties ? Object.fromEntries(Object.entries(properties).map(([name, schema]) => [name, child(schema)])) : value2;
+    properties: (value) => {
+      const properties = asRecord3(value);
+      return properties ? Object.fromEntries(Object.entries(properties).map(([name, schema]) => [name, child(schema)])) : value;
     },
     items: child,
     anyOf: normalizeList(child),
@@ -2464,8 +2529,8 @@ function normalizeSchema(value, depth = 0) {
 }
 function normalizePart(value) {
   const part = asRecord3(normalizeFields(value, ["executableCode", "codeExecutionResult"], {
-    inlineData: (value2) => normalizeFields(value2, ["mimeType"]),
-    fileData: (value2) => normalizeFields(value2, ["mimeType", "fileUri"])
+    inlineData: (value) => normalizeFields(value, ["mimeType"]),
+    fileData: (value) => normalizeFields(value, ["mimeType", "fileUri"])
   }));
   if (!part)
     return value;
@@ -2488,18 +2553,18 @@ var normalizeDeclaration = (value) => normalizeFields(value, ["parametersJsonSch
 });
 var normalizeTool = (value) => normalizeFields(value, ["codeExecution", "urlContext"], {
   functionDeclarations: normalizeList(normalizeDeclaration),
-  googleSearch: (value2) => normalizeFields(value2, ["excludeDomains", "timeRangeFilter", "includedDomains"], {
-    enhancedContent: (value3) => normalizeFields(value3, [], {
-      imageSearch: (value4) => normalizeFields(value4, ["maxResultCount"])
+  googleSearch: (value) => normalizeFields(value, ["excludeDomains", "timeRangeFilter", "includedDomains"], {
+    enhancedContent: (value) => normalizeFields(value, [], {
+      imageSearch: (value) => normalizeFields(value, ["maxResultCount"])
     })
   }),
-  googleSearchRetrieval: (value2) => normalizeFields(value2, [], {
-    dynamicRetrievalConfig: (value3) => normalizeFields(value3, ["dynamicThreshold"])
+  googleSearchRetrieval: (value) => normalizeFields(value, [], {
+    dynamicRetrievalConfig: (value) => normalizeFields(value, ["dynamicThreshold"])
   })
 });
 function normalizeImageConfig(value) {
   const image = asRecord3(normalizeFields(value, ["aspectRatio", "imageSize"], {
-    imageOutputOptions: (options2) => normalizeFields(options2, ["mimeType", "compressionQuality"])
+    imageOutputOptions: (options) => normalizeFields(options, ["mimeType", "compressionQuality"])
   }));
   if (!image)
     return value;
@@ -2529,7 +2594,7 @@ var normalizeGenerationConfig = (value) => normalizeFields(value, [
   "responseLogprobs",
   "mediaResolution"
 ], {
-  thinkingConfig: (value2) => normalizeFields(value2, ["thinkingLevel", "thinkingBudget", "includeThoughts"]),
+  thinkingConfig: (value) => normalizeFields(value, ["thinkingLevel", "thinkingBudget", "includeThoughts"]),
   responseSchema: normalizeSchema,
   imageConfig: normalizeImageConfig
 });
@@ -2553,7 +2618,7 @@ function normalizeGeminiRequest(gemini, { countTokens, model } = {}) {
     tools: normalizeList(normalizeTool),
     generationConfig: normalizeGenerationConfig,
     toolConfig: (value) => normalizeFields(value, [], {
-      functionCallingConfig: (value2) => normalizeFields(value2, ["allowedFunctionNames", "streamFunctionCallArguments"])
+      functionCallingConfig: (value) => normalizeFields(value, ["allowedFunctionNames", "streamFunctionCallArguments"])
     })
   });
   if (countTokens && model)
@@ -2675,6 +2740,40 @@ function systemInstruction(value) {
 
 `) }] } : undefined;
 }
+function claude56Model(model) {
+  const normalized = model.trim().toLowerCase().replace(/^.*\//, "");
+  return /^(?:claude-)?(?:opus|sonnet)-5-[56](?:[-\[].*)?$/.test(normalized) || /^(?:claude-)?fable-[a-z0-9][a-z0-9._-]*(?:\[.*\])?$/.test(normalized);
+}
+function structuredOutputInstruction(schema) {
+  if (!schema || typeof schema !== "object")
+    return "You must format your entire response as a valid JSON object. Do not include any explanations, markdown code blocks (such as ```json), or any text outside of the JSON object.";
+  return `You must format your entire response as valid JSON that conforms strictly to the following JSON schema:
+JSON Schema:
+${JSON.stringify(schema)}
+Do not include any explanations, markdown code blocks (such as \`\`\`json), or any text outside of the JSON object.`;
+}
+function prepareClaudeStructuredOutput(request, model) {
+  if (!claude56Model(model))
+    return;
+  const config = asRecord3(request.generationConfig);
+  if (!config)
+    return;
+  const schema = config.responseSchema ?? config.responseJsonSchema;
+  if (schema == null)
+    return;
+  const instruction = structuredOutputInstruction(schema);
+  const current = asRecord3(request.systemInstruction);
+  const parts = Array.isArray(current?.parts) ? current.parts.filter((part) => asRecord3(part)?.text !== undefined) : [];
+  request.systemInstruction = { ...current ?? { role: "user" }, role: "user", parts: [...parts, { text: instruction }] };
+  const next = { ...config };
+  for (const key of ["responseSchema", "responseJsonSchema", "responseMimeType"])
+    delete next[key];
+  request.generationConfig = next;
+  const calling = asRecord3(asRecord3(request.toolConfig)?.functionCallingConfig);
+  if (calling && ["ANY", "VALIDATED", 2, 4].some((mode) => calling.mode === mode)) {
+    request.toolConfig = { ...asRecord3(request.toolConfig), functionCallingConfig: { ...calling, mode: "AUTO" } };
+  }
+}
 function positiveLimit(value) {
   return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : undefined;
 }
@@ -2766,6 +2865,7 @@ function geminiRequest(input, mode, envelope) {
     fillClaudeToolIDs(request.contents);
   normalizeGeneration(request, input);
   defaultClaudeToolMode(request, input, mode);
+  prepareClaudeStructuredOutput(request, input.model);
   return orderObjectKeys(request, agentRequestOrder);
 }
 function frameHeaders(_input) {
@@ -2876,7 +2976,7 @@ function inBandError(record) {
 }
 function inBandShape(value) {
   if (Array.isArray(value))
-    return value.reduce((shape2, entry) => shape2 | inBandShape(entry), 0);
+    return value.reduce((shape, entry) => shape | inBandShape(entry), 0);
   const record = asRecord3(value);
   if (!record)
     return 0;
@@ -2987,8 +3087,8 @@ function unwrapAICodeChunk(raw, observe, redactError) {
   if (!outer || failed)
     finalize(observe, false);
   if (!outer || inBandError(outer)) {
-    const safe2 = redactError ? scrubInBandErrors(parsed, redactError) : parsed;
-    return safe2 === parsed ? raw : JSON.stringify(safe2);
+    const safe = redactError ? scrubInBandErrors(parsed, redactError) : parsed;
+    return safe === parsed ? raw : JSON.stringify(safe);
   }
   const body = asRecord3(outer.response) ?? outer;
   const safe = redactError ? asRecord3(scrubInBandErrors(body, redactError)) ?? body : body;
@@ -3356,21 +3456,21 @@ function flattenObjectUnion(schema, keyword) {
   const options = new Map;
   for (const branch of branches) {
     for (const [name, value] of Object.entries(asRecord3(branch.properties) ?? {})) {
-      const group2 = options.get(name) ?? { values: [], branches: 0 };
-      if (!group2.values.some((option) => isDeepStrictEqual4(option, value)))
-        group2.values.push(value);
-      group2.branches++;
-      options.set(name, group2);
+      const group = options.get(name) ?? { values: [], branches: 0 };
+      if (!group.values.some((option) => isDeepStrictEqual4(option, value)))
+        group.values.push(value);
+      group.branches++;
+      options.set(name, group);
     }
   }
   const properties = new Map(Object.entries(asRecord3(schema.properties) ?? {}));
-  for (const [name, group2] of options) {
-    const { values } = group2;
+  for (const [name, group] of options) {
+    const { values } = group;
     const alternative = values.length === 1 ? values[0] : { anyOf: values };
     const existing = properties.get(name);
     if (!properties.has(name))
       properties.set(name, alternative);
-    else if (group2.branches === branches.length && !isDeepStrictEqual4(existing, alternative)) {
+    else if (group.branches === branches.length && !isDeepStrictEqual4(existing, alternative)) {
       properties.set(name, { allOf: [existing, alternative] });
     }
   }
@@ -3399,7 +3499,7 @@ function projectTypes(schema) {
   if (!Array.isArray(schema.type) || !schema.type.length)
     return schema;
   const types = [...new Set(typesOf(schema))];
-  const nonNull = types.filter((type2) => type2 !== "null");
+  const nonNull = types.filter((type) => type !== "null");
   const type = Object.hasOwn(schema, "items") && nonNull.includes("array") ? "array" : asRecord3(schema.properties) && nonNull.includes("object") ? "object" : nonNull[0] ?? "null";
   let result = { ...schema, type };
   if (types.includes("null"))
@@ -3422,8 +3522,8 @@ function projectUnion(schema, keyword) {
   const types = [...new Set(candidates.flatMap(typesOf))];
   const nonNull = candidates.filter((branch) => branch.type !== "null");
   const score = (branch) => {
-    const types2 = typesOf(branch);
-    return types2.includes("object") ? 3 : types2.includes("array") ? 2 : types2.some((type) => type !== "null") ? 1 : 0;
+    const types = typesOf(branch);
+    return types.includes("object") ? 3 : types.includes("array") ? 2 : types.some((type) => type !== "null") ? 1 : 0;
   };
   const selected = nonNull.reduce((best, branch) => !best || score(branch) > score(best) ? branch : best, undefined) ?? { type: "null" };
   const nullable = types.includes("null") || candidates.some((branch) => branch.nullable === true);
@@ -3455,7 +3555,7 @@ function cleanSchema(value, strategy) {
     return [key, child];
   }));
   if (Object.hasOwn(schema, "const"))
-    clean.enum = Array.isArray(schema.enum) ? schema.enum.filter((value2) => isDeepStrictEqual4(value2, schema.const)) : [schema.const];
+    clean.enum = Array.isArray(schema.enum) ? schema.enum.filter((value) => isDeepStrictEqual4(value, schema.const)) : [schema.const];
   const merged = mergeAllOf(clean);
   if (!asRecord3(merged))
     return merged;
@@ -3479,21 +3579,21 @@ function sanitizeToolSchemas(body, { flattenUnions }) {
         const entry = asRecord3(declaration);
         if (!entry)
           return declaration;
-        const clean2 = { ...entry };
+        const clean = { ...entry };
         for (const alias of ["parametersJsonSchema", "parameters_json_schema"]) {
-          if (!Object.hasOwn(clean2, alias))
+          if (!Object.hasOwn(clean, alias))
             continue;
-          const candidate = clean2[alias];
-          const hasParams = Object.hasOwn(clean2, "parameters");
-          const params = clean2.parameters;
+          const candidate = clean[alias];
+          const hasParams = Object.hasOwn(clean, "parameters");
+          const params = clean.parameters;
           const keepParams = asRecord3(params) !== undefined || candidate === null || hasParams && params !== null && asRecord3(candidate) === undefined;
           if (!keepParams)
-            clean2.parameters = candidate;
-          delete clean2[alias];
+            clean.parameters = candidate;
+          delete clean[alias];
         }
-        if (Object.hasOwn(clean2, "parameters"))
-          clean2.parameters = sanitizeSchema(clean2.parameters, flattenUnions ? "claude-tool" : "tool");
-        return clean2;
+        if (Object.hasOwn(clean, "parameters"))
+          clean.parameters = sanitizeSchema(clean.parameters, flattenUnions ? "claude-tool" : "tool");
+        return clean;
       }) };
     });
   const config = asRecord3(request.generationConfig);
@@ -3543,6 +3643,11 @@ function expiringCache(now, max = SIGNATURE_CACHE_MAX, ttl = SIGNATURE_CACHE_TTL
     },
     forget(key) {
       cache.delete(key);
+    },
+    forgetMatching(predicate) {
+      for (const key of cache.keys())
+        if (predicate(key))
+          cache.delete(key);
     }
   };
 }
@@ -3595,6 +3700,9 @@ function singleCallField(part) {
 function hasAnyCallField(part) {
   return callFields.some((field) => asRecord3(part[field]) !== undefined);
 }
+function hasServerSideToolField(part) {
+  return ["toolCall", "tool_call", "toolResponse", "tool_response"].some((field) => asRecord3(part[field]) !== undefined);
+}
 function rewriteSignatures(body, visit, claude = false) {
   const record = asRecord3(body);
   if (!record)
@@ -3603,18 +3711,21 @@ function rewriteSignatures(body, visit, claude = false) {
     const content = asRecord3(value);
     if (!Array.isArray(content?.parts))
       return value;
-    const parts = content.parts.flatMap((value2) => {
-      const part = asRecord3(value2);
+    const parts = content.parts.flatMap((value) => {
+      const part = asRecord3(value);
       if (!part)
-        return [value2];
-      const { thoughtSignature: _camel, thought_signature: _snake, ...clean2 } = part;
-      visit(part, clean2, history ? content.role : undefined);
-      if (claude && !realSignature(clean2)) {
-        const carrier = (_camel !== undefined || _snake !== undefined) && Object.keys(clean2).every((key) => key === "text" && clean2.text === "");
+        return [value];
+      const { thoughtSignature: _camel, thought_signature: _snake, ...clean } = part;
+      if (hasServerSideToolField(part)) {
+        return [clean];
+      }
+      visit(part, clean, history ? content.role : undefined);
+      if (claude && !realSignature(clean)) {
+        const carrier = (_camel !== undefined || _snake !== undefined) && Object.keys(clean).every((key) => key === "text" && clean.text === "");
         if (part.thought === true || carrier)
           return [];
       }
-      return [clean2];
+      return [clean];
     });
     if (claude && history && content.role === "model" && content.parts.length && !parts.length)
       return;
@@ -3656,8 +3767,8 @@ function digestOf(call) {
 function unambiguous(part, field) {
   return !partTypes.some((key) => key !== field && Object.hasOwn(part, key));
 }
-function rememberUnique(matches2, id, value) {
-  matches2.set(id, matches2.has(id) ? undefined : value);
+function rememberUnique(matches, id, value) {
+  matches.set(id, matches.has(id) ? undefined : value);
 }
 function restoreCall(call, observed) {
   const { original } = observed;
@@ -3715,23 +3826,33 @@ function createSignatureReplay(now) {
       return { cache: unsigned, observed: unsignedCall };
   }
   return {
+    invalidate(scope, context) {
+      const owned = replayScope(scope, context);
+      if (!owned)
+        return;
+      const prefix = JSON.stringify(owned).slice(0, -1);
+      for (const cache of [signed, unsigned, textParts])
+        cache.forgetMatching((key) => key.startsWith(prefix));
+    },
     apply(body, scope, context) {
       const claude = targetsClaude(scope, context);
       scope = replayScope(scope, context);
       if (!scope) {
-        const request2 = rewriteSignatures(body, (part, clean, role) => {
+        const request = rewriteSignatures(body, (part, clean, role) => {
           if (!claude && role === "model" && singleCallField(part) && isSkipSentinel(rawSignature(part))) {
             clean.thoughtSignature = SKIP_THOUGHT_SIGNATURE;
           }
         }, claude);
         if (!claude)
-          ensureGeminiTurnCallSignatures(request2);
-        return request2;
+          ensureGeminiTurnCallSignatures(request);
+        return request;
       }
       const calls = new Map;
       const results = new Map;
       const callCandidates = [];
       const request = rewriteSignatures(body, (part, clean, role) => {
+        if (hasServerSideToolField(part))
+          return;
         if (role === "model" && !hasAnyCallField(part)) {
           const sig = realSignature(part);
           if (sig && textParts.recall(keyOf(scope, digestOf(clean))) === sig)
@@ -3837,14 +3958,18 @@ function createSignatureReplay(now) {
               segments.delete(key);
               continue;
             }
-            for (const value2 of Array.isArray(content?.parts) ? content.parts : []) {
-              const part = asRecord3(value2);
+            for (const value of Array.isArray(content?.parts) ? content.parts : []) {
+              const part = asRecord3(value);
               if (!part) {
                 segments.delete(key);
                 continue;
               }
               const { thoughtSignature: _camel, thought_signature: _snake, ...clean } = part;
               const sig = realSignature(part);
+              if (hasServerSideToolField(part)) {
+                segments.delete(key);
+                continue;
+              }
               if (hasAnyCallField(part)) {
                 segments.delete(key);
                 for (const field of callFields) {
@@ -3856,13 +3981,13 @@ function createSignatureReplay(now) {
                       pendingCalls.push({ key: keyOf(ownedScope, call.id), observed: null });
                     continue;
                   }
-                  const id2 = call.id || `call_${randomUUID5().replaceAll("-", "")}`;
+                  const id = call.id || `call_${randomUUID5().replaceAll("-", "")}`;
                   const observed = { digest: digestOf(call), sig };
                   if (!call.id) {
                     observed.original = { id: call.id, args: call.args === null ? "null" : Object.hasOwn(call, "args") ? undefined : "missing" };
-                    part[field] = { ...call, id: id2 };
+                    part[field] = { ...call, id };
                   }
-                  pendingCalls.push({ key: keyOf(ownedScope, id2), observed });
+                  pendingCalls.push({ key: keyOf(ownedScope, id), observed });
                 }
                 continue;
               }
@@ -3874,12 +3999,12 @@ function createSignatureReplay(now) {
                 const previous = segments.get(key);
                 const { text: _text, ...shape } = clean;
                 const { text: _previousText, ...previousShape } = previous ?? {};
-                const segment2 = previous && digestOf(shape) === digestOf(previousShape) ? { ...clean, text: String(previous.text) + part.text } : clean;
+                const segment = previous && digestOf(shape) === digestOf(previousShape) ? { ...clean, text: String(previous.text) + part.text } : clean;
                 if (sig) {
-                  rememberText(segment2, sig);
+                  rememberText(segment, sig);
                   segments.delete(key);
                 } else
-                  segments.set(key, segment2);
+                  segments.set(key, segment);
                 continue;
               }
               const carrier = Object.keys(clean).every((field) => field === "thought" || field === "text" && clean.text === "");
@@ -4016,10 +4141,10 @@ function parseBucket(data) {
   };
 }
 function parseGroups(value) {
-  return rows(value).map((group2) => ({
-    displayName: asText2(field(group2, "displayName")),
-    description: asText2(group2.description),
-    buckets: rows(group2.buckets).map(parseBucket).filter((bucket) => bucket.bucketId || bucket.displayName || bucket.resetTime || bucket.remainingFraction !== null || bucket.remainingAmount !== null)
+  return rows(value).map((group) => ({
+    displayName: asText2(field(group, "displayName")),
+    description: asText2(group.description),
+    buckets: rows(group.buckets).map(parseBucket).filter((bucket) => bucket.bucketId || bucket.displayName || bucket.resetTime || bucket.remainingFraction !== null || bucket.remainingAmount !== null)
   }));
 }
 function parseSummary(value) {
@@ -4070,16 +4195,16 @@ function parseCredits(value) {
   for (const raw of value) {
     const entry = asRecord3(raw);
     const rawType = field(entry, "creditType");
-    const creditType2 = enumName(rawType, ["CREDIT_TYPE_UNSPECIFIED", "GOOGLE_ONE_AI"]);
-    if (!creditType2 && integer(rawType) !== null)
+    const creditType = enumName(rawType, ["CREDIT_TYPE_UNSPECIFIED", "GOOGLE_ONE_AI"]);
+    if (!creditType && integer(rawType) !== null)
       continue;
     const creditAmount = integer(field(entry, "creditAmount"));
     const minimumUsable = integer(field(entry, "minimumUsableCreditAmount"));
     const valid = creditAmount !== null && creditAmount >= 0 && minimumUsable !== null && minimumUsable >= 0;
-    if (!creditType2 || creditType2 === "GOOGLE_ONE_AI" && (++googleEntries > 1 || !valid))
+    if (!creditType || creditType === "GOOGLE_ONE_AI" && (++googleEntries > 1 || !valid))
       creditsVerified = false;
-    if (creditType2 && valid)
-      availableCredits.push({ creditType: creditType2, creditAmount, minimumUsable });
+    if (creditType && valid)
+      availableCredits.push({ creditType, creditAmount, minimumUsable });
   }
   return { availableCredits, creditsVerified };
 }
@@ -4137,7 +4262,7 @@ function parseClaimQuotaStatus(body) {
 function creditsUsable(quota) {
   if (quota.creditsVerified === false)
     return { usable: false, amount: 0, min: 0 };
-  const credit = quota.availableCredits.find(({ creditType: creditType2 }) => creditType2 === "GOOGLE_ONE_AI" || String(creditType2) === "1");
+  const credit = quota.availableCredits.find(({ creditType }) => creditType === "GOOGLE_ONE_AI" || String(creditType) === "1");
   if (!credit)
     return { usable: false, amount: 0, min: 0 };
   const { creditAmount: amount, minimumUsable: min } = credit;
@@ -4164,28 +4289,28 @@ async function requestQuota(deps, token, quotaProject, signal, claim, accountId)
   if (!token.trim())
     throw new QuotaRequestError("A scoped OAuth token is required for quota requests.", true);
   const send = async (headerProject) => {
-    let response2;
+    let response;
     try {
       const headers = new Headers({ Authorization: `Bearer ${token}`, "User-Agent": deps.userAgent, Accept: "application/json" });
       if (headerProject)
         headers.set("X-Goog-User-Project", headerProject);
       if (claim)
         headers.set("Content-Type", "application/json");
-      response2 = await deps.fetch(url, { method: claim ? "POST" : "GET", headers, body: claim ? JSON.stringify(claim) : undefined, redirect: "manual", signal });
+      response = await deps.fetch(url, { method: claim ? "POST" : "GET", headers, body: claim ? JSON.stringify(claim) : undefined, redirect: "manual", signal });
     } catch {
       requireActive2(signal);
       throw new QuotaRequestError(`AICode ${operation} could not be reached.`);
     }
-    let body2;
+    let body;
     try {
-      body2 = await response2.text();
+      body = await response.text();
       if (!claim)
         requireActive2(signal);
     } catch {
       requireActive2(signal);
       throw invalidQuotaResponse();
     }
-    return { response: response2, body: body2 };
+    return { response, body };
   };
   const project = userProjectHeaderOf(quotaProject);
   let { response, body } = await send(project);
@@ -4317,10 +4442,10 @@ function parseCCPAQuota(quotaBody, summaryBody, catalog) {
     const summaryError = summaryData.error ?? asRecord3(summaryData.response)?.error;
     if (summaryError != null)
       throw responseError(summaryError);
-    groups = parseGroups(summaryData.groups).map((group2) => ({
-      ...group2,
-      buckets: group2.buckets.filter((bucket) => !bucket.disabled).map((bucket) => bucket.remainingFraction === null && bucket.remainingAmount === null && bucket.resetTime ? { ...bucket, remainingFraction: 0 } : bucket)
-    })).filter((group2) => group2.buckets.length > 0);
+    groups = parseGroups(summaryData.groups).map((group) => ({
+      ...group,
+      buckets: group.buckets.filter((bucket) => !bucket.disabled).map((bucket) => bucket.remainingFraction === null && bucket.remainingAmount === null && bucket.resetTime ? { ...bucket, remainingFraction: 0 } : bucket)
+    })).filter((group) => group.buckets.length > 0);
     description = asText2(summaryData.description);
   }
   const buckets = Array.from(grouped.values(), ({ modelIds, ...bucket }) => ({
@@ -4481,9 +4606,9 @@ function formatPlanTier(tier) {
   }
 }
 function groupWindows(groups, hasModelBuckets) {
-  return groups.flatMap((group2) => {
-    const pool = poolName(group2.displayName);
-    return group2.buckets.filter((bucket) => !bucket.disabled).map((bucket) => {
+  return groups.flatMap((group) => {
+    const pool = poolName(group.displayName);
+    return group.buckets.filter((bucket) => !bucket.disabled).map((bucket) => {
       const span = windowSpan(bucket.window) || windowSpan(bucket.refreshWindowLabel) || windowSpan(bucket.displayName) || windowSpan(bucket.bucketId);
       return {
         name: poolWindowName(bucket, pool, span),
@@ -4502,7 +4627,7 @@ function groupWindows(groups, hasModelBuckets) {
 function snapshotFromStatus(quota, now) {
   const credit = creditsUsable(quota);
   const allGroups = [...quota.summary?.groups ?? [], ...quota.groups];
-  const familyPools = allGroups.map((group2) => ({ pool: poolName(group2.displayName), about: `${group2.displayName} ${group2.description}`.toLowerCase() })).filter(({ pool }) => pool && !/\d/.test(pool));
+  const familyPools = allGroups.map((group) => ({ pool: poolName(group.displayName), about: `${group.displayName} ${group.description}`.toLowerCase() })).filter(({ pool }) => pool && !/\d/.test(pool));
   const poolForFamily = (family) => {
     const key = family.toLowerCase();
     return key ? familyPools.find(({ about }) => about.includes(key))?.pool ?? "" : "";
@@ -4652,15 +4777,15 @@ function applyPassiveExhaustion(snapshot, model, resetTime, now) {
     passiveExhaustedAt: 0
   };
   const key = modelKey(model);
-  const matches2 = (window) => key && window.models.some((id) => modelKey(id) === key);
+  const matches = (window) => key && window.models.some((id) => modelKey(id) === key);
   const exhausted = { used: 100, resetsAt: resetTime };
-  const windows = base.windows.map((window) => matches2(window) ? {
+  const windows = base.windows.map((window) => matches(window) ? {
     ...window,
     ...exhausted,
     resetsAt: resetTime || window.resetsAt,
     display: undefined
   } : window);
-  if (key && !base.windows.some(matches2)) {
+  if (key && !base.windows.some(matches)) {
     windows.push({ name: model, ...exhausted, span: 0, models: [model], family: modelFamily(model), pool: "" });
   }
   return { ...base, windows, passiveExhaustedAt: now };
@@ -5127,6 +5252,17 @@ function buildLoader(deps, tm, opts, scopeAuth) {
       const url = `${mode === "aicode" ? aicode : ccpa}:${route.action}${route.stream ? "?alt=sse" : ""}`;
       const requestProject = project && withQuotaProject(url) ? userProjectHeaderOf(project) : "";
       const headers = { ...framed.headers, ...requestProject ? { "X-Goog-User-Project": requestProject } : {} };
+      const unified = auth.metadata?.oauth_client === "unified";
+      const ccpaHost = (() => {
+        try {
+          const host = new URL(deps.ccpaBase).hostname.toLowerCase().replace(/\.$/, "");
+          return host === "cloudcode-pa.googleapis.com" || host.startsWith("cloudcode-pa-") || host.endsWith("-cloudcode-pa.googleapis.com") || host.endsWith(".cloudcode-pa.googleapis.com") || host.endsWith("-cloudcode-pa.sandbox.googleapis.com") || host.endsWith(".cloudcode-pa.sandbox.googleapis.com");
+        } catch {
+          return false;
+        }
+      })();
+      if (unified && mode === "ccpa" && ccpaHost)
+        headers[ACCOUNT_TRACK_HEADER] = auth.metadata?.account_track === "business" ? "business" : ACCOUNT_TRACK_CONSUMER;
       let authRetried = false;
       let capacityRetries = 0;
       let paid = false;
@@ -5175,12 +5311,12 @@ function buildLoader(deps, tm, opts, scopeAuth) {
       const recordPassiveExhaustion = async (decision) => {
         const reported = normalizeModelID(decision.model);
         const exhausted = reported && (reported === route.model || Object.hasOwn(catalog?.models ?? {}, reported)) ? reported : model;
-        await updateState(deps.stateDir, accountId, (state2) => {
+        await updateState(deps.stateDir, accountId, (state) => {
           requireActive2(signal);
-          if ((state2.quotaResetRevision ?? 0) !== resetRevision || state2.quotaResetGuards?.some((guard) => guard.pending))
+          if ((state.quotaResetRevision ?? 0) !== resetRevision || state.quotaResetGuards?.some((guard) => guard.pending))
             return {};
-          const quota = quotaForProject(state2, quotaProject);
-          if (state2.quota && !quota)
+          const quota = quotaForProject(state, quotaProject);
+          if (state.quota && !quota)
             return {};
           return { quota: { ...applyPassiveExhaustion(quota, exhausted, decision.resetTime, deps.now()), project: quotaProject } };
         });
@@ -5239,17 +5375,20 @@ function buildLoader(deps, tm, opts, scopeAuth) {
           }
           const stream = route.stream && !/\bjson\b/i.test(response.headers.get("content-type") ?? "");
           const observer = signatures.createResponseObserver(scope, identity);
-          const redact = (body2) => redactErrorBody(body2, credentials);
+          const redact = (body) => redactErrorBody(body, credentials);
           const options = { status: response.status, statusText: response.statusText, headers: replyHeaders(response, stream, sentModel) };
           if (stream)
-            return new Response(rewriteSSE(response.body, observer, signal, redact, (raw3) => observeInBandError(response.status, raw3)), options);
-          const raw2 = await response.text();
+            return new Response(rewriteSSE(response.body, observer, signal, redact, (raw) => observeInBandError(response.status, raw)), options);
+          const raw = await response.text();
           requireActive2(signal);
-          await observeInBandError(response.status, raw2);
-          return new Response(unwrapAICodeBody(raw2, observer, redact), options);
+          await observeInBandError(response.status, raw);
+          return new Response(unwrapAICodeBody(raw, observer, redact), options);
         }
         const raw = await readErrorBody(response, signal);
         requireActive2(signal);
+        if (response.status === 400 && raw && /does not match with tool call context|tool type.*does not match/i.test(raw)) {
+          signatures.invalidate(scope, identity);
+        }
         const failure = (signIn = "kept") => {
           const safe = safeErrorResponse(response, raw, credentials);
           if (response.status === 401)
@@ -5275,10 +5414,10 @@ function buildLoader(deps, tm, opts, scopeAuth) {
             } else {
               const pinned = auth;
               const retryAuth = async () => {
-                const current2 = await readCurrent();
-                if (!isDeepStrictEqual6(current2, pinned))
+                const current = await readCurrent();
+                if (!isDeepStrictEqual6(current, pinned))
                   throw changed();
-                return current2;
+                return current;
               };
               await retryAuth();
               requireActive2(signal);
@@ -5379,8 +5518,11 @@ function generatePKCE() {
 }
 
 // src/auth/oauth.ts
-function buildAuthURL(deps, state, redirectURI, challenge) {
-  const clientId = requireClientId(deps);
+function buildUnifiedAuthURL(deps, state, redirectURI, challenge) {
+  return buildOAuthURL(deps, deps.unifiedOAuthClientId?.trim() || UNIFIED_OAUTH_CLIENT_ID, FLEXIBLE_API_SCOPE, state, redirectURI, challenge);
+}
+function buildOAuthURL(deps, configuredClientID, scope, state, redirectURI, challenge) {
+  const clientId = configuredClientID.trim() || requireClientId(deps);
   let url;
   try {
     url = new URL(deps.authURL);
@@ -5394,7 +5536,7 @@ function buildAuthURL(deps, state, redirectURI, challenge) {
     response_type: "code",
     access_type: "offline",
     prompt: "consent",
-    scope: SCOPES.join(" "),
+    scope,
     redirect_uri: redirectURI,
     state,
     code_challenge: challenge,
@@ -5407,6 +5549,42 @@ async function exchangeCode(deps, code, redirectURI, verifier, signal) {
   const { access, refresh, expires } = await requestToken(deps, { type: "authorization_code", code, redirectURI, verifier }, signal);
   return { access, refresh, expires };
 }
+async function exchangeUnifiedCode(deps, code, redirectURI, verifier, signal) {
+  let token;
+  try {
+    token = await requestToken(deps, {
+      type: "authorization_code",
+      code,
+      redirectURI,
+      verifier,
+      clientId: deps.unifiedOAuthClientId?.trim() || UNIFIED_OAUTH_CLIENT_ID,
+      clientSecret: deps.unifiedOAuthClientSecret ?? UNIFIED_OAUTH_CLIENT_SECRET,
+      oauthClient: "unified"
+    }, signal);
+  } catch (error) {
+    if (!(error instanceof OAuthRequestError) || !["scope", "unified_scope"].includes(error.kind))
+      throw error;
+    token = await requestToken(deps, {
+      type: "authorization_code",
+      code,
+      redirectURI,
+      verifier,
+      clientId: deps.unifiedOAuthClientId?.trim() || UNIFIED_OAUTH_CLIENT_ID,
+      clientSecret: deps.unifiedOAuthClientSecret ?? UNIFIED_OAUTH_CLIENT_SECRET,
+      oauthClient: "unified",
+      scope: UNIFIED_BUSINESS_SCOPES.join(" ")
+    }, signal);
+  }
+  let { access, refresh, expires, scope } = token;
+  if (refresh && !scope?.split(/\s+/).includes("https://www.googleapis.com/auth/cloud-platform")) {
+    const broad = await refreshTokensForMetadata(deps, refresh, { oauth_client: "unified" }, { scope: SCOPES.join(" "), signal });
+    access = broad.access;
+    refresh = broad.refresh;
+    expires = broad.expires;
+    scope = broad.scope;
+  }
+  return { access, refresh, expires, ...scope === undefined ? {} : { scope }, oauthClient: "unified" };
+}
 async function fetchUserInfo(deps, access, signal) {
   const info = await requestJSON(deps, "UserInfo", deps.userInfoURL, {
     method: "GET",
@@ -5418,16 +5596,20 @@ async function fetchUserInfo(deps, access, signal) {
   }
   return email;
 }
-function codeAssistBase(deps) {
-  return `${deps.ccpaBase.replace(/\/+$/, "")}/${CCPA_API_VERSION}`;
+function codeAssistBase(deps, endpoint) {
+  return `${(endpoint?.trim() || deps.ccpaBase).replace(/\/+$/, "")}/${CCPA_API_VERSION}`;
 }
 function projectIdOf(value) {
   return asText2(value) || asText2(asRecord3(value)?.id);
 }
-async function loadCodeAssist(deps, access, project, signal) {
-  const raw = await requestJSON(deps, "Project discovery", `${codeAssistBase(deps)}:loadCodeAssist`, {
+async function loadCodeAssist(deps, access, project, signal, metadata, endpoint) {
+  const headers = { Authorization: `Bearer ${access}`, "Content-Type": "application/json" };
+  const base = endpoint?.trim() || deps.ccpaBase;
+  if (metadata?.[OAUTH_CLIENT_METADATA_KEY] === "unified" && validCloudCodeEndpoint(base))
+    headers[ACCOUNT_TRACK_HEADER] = accountTrackOf(metadata);
+  const raw = await requestJSON(deps, "Project discovery", `${codeAssistBase(deps, endpoint)}:loadCodeAssist`, {
     method: "POST",
-    headers: { Authorization: `Bearer ${access}`, "Content-Type": "application/json" },
+    headers,
     body: JSON.stringify({
       metadata: { ideType: "ANTIGRAVITY" },
       mode: "FULL_ELIGIBILITY_CHECK",
@@ -5441,14 +5623,33 @@ async function loadCodeAssist(deps, access, project, signal) {
     currentTier: asText2(asRecord3(raw.currentTier)?.id)
   };
 }
-async function onboardUser(deps, access, tierId, signal) {
-  const base = codeAssistBase(deps);
+async function onboardUser(deps, access, tierId, signal, metadata, endpoint) {
+  const dynamicEndpoint = validCloudCodeEndpoint(endpoint || "");
+  const dailyEndpoint = validCloudCodeEndpoint(deps.ccpaBase);
+  const bases = dynamicEndpoint && dynamicEndpoint !== dailyEndpoint ? [codeAssistBase(deps, dynamicEndpoint), codeAssistBase(deps, dailyEndpoint)] : [codeAssistBase(deps, dynamicEndpoint || dailyEndpoint)];
   const authorization = { Authorization: `Bearer ${access}` };
-  let operation = await requestJSON(deps, "Project onboarding", `${base}:onboardUser`, {
-    method: "POST",
-    headers: { ...authorization, "Content-Type": "application/json" },
-    body: JSON.stringify({ tierId, metadata: { ideType: "ANTIGRAVITY" } })
-  }, signal);
+  if (metadata?.[OAUTH_CLIENT_METADATA_KEY] === "unified" && validCloudCodeEndpoint(endpoint || deps.ccpaBase)) {
+    authorization[ACCOUNT_TRACK_HEADER] = accountTrackOf(metadata);
+  }
+  let base = bases[0];
+  let operation;
+  try {
+    operation = await requestJSON(deps, "Project onboarding", `${base}:onboardUser`, {
+      method: "POST",
+      headers: { ...authorization, "Content-Type": "application/json" },
+      body: JSON.stringify({ tierId, metadata: { ideType: "ANTIGRAVITY" } })
+    }, signal);
+  } catch (error) {
+    const unsupported = error instanceof OAuthRequestError && [error.status, error.responseCode].some((status) => [404, 405, 501].includes(status ?? 0));
+    if (!unsupported || bases.length < 2)
+      throw error;
+    base = bases[1];
+    operation = await requestJSON(deps, "Project onboarding", `${base}:onboardUser`, {
+      method: "POST",
+      headers: { ...authorization, "Content-Type": "application/json" },
+      body: JSON.stringify({ tierId, metadata: { ideType: "ANTIGRAVITY" } })
+    }, signal);
+  }
   const name = asText2(operation.name);
   for (let attempts = 0;operation.done !== true && attempts < 30; attempts++) {
     if (!/^operations\/[\w-]+(?:\/[\w-]+)*$/.test(name)) {
@@ -5524,10 +5725,10 @@ function validateLoginEligibility(raw, selected) {
     for (const entry of tiers) {
       const item = asRecord3(entry);
       let id = "";
-      for (const field2 of ["tierId", "tier_id"]) {
-        if (!item || !Object.hasOwn(item, field2))
+      for (const field of ["tierId", "tier_id"]) {
+        if (!item || !Object.hasOwn(item, field))
           continue;
-        const value = item[field2];
+        const value = item[field];
         if (typeof value !== "string" || !loginMetadataID.test(value) || id && id !== value)
           throw loginDenied();
         id = value;
@@ -5535,10 +5736,10 @@ function validateLoginEligibility(raw, selected) {
       if (!selected || !id || id.toLowerCase() === selected.toLowerCase())
         throw loginDenied();
       let reason = "";
-      for (const field2 of ["reasonCode", "reason_code"]) {
-        if (!item || !Object.hasOwn(item, field2))
+      for (const field of ["reasonCode", "reason_code"]) {
+        if (!item || !Object.hasOwn(item, field))
           continue;
-        const value = item[field2];
+        const value = item[field];
         if (typeof value !== "string" || !knownTierDenials.has(value) || reason && reason !== value)
           throw loginDenied();
         reason = value;
@@ -5548,22 +5749,23 @@ function validateLoginEligibility(raw, selected) {
     }
   }
 }
-async function fetchLoginProject(deps, access, signal) {
-  const first = await loadCodeAssist(deps, access, undefined, signal);
+async function fetchLoginProject(deps, access, signal, metadata) {
+  const first = await loadCodeAssist(deps, access, undefined, signal, metadata);
   const tier = selectedLoginTier(first.raw);
   validateLoginEligibility(first.raw, tier);
   const project = { projectId: first.projectId, paidTier: loginTier(first.raw, "paidTier", "paid_tier"), currentTier: loginTier(first.raw, "currentTier", "current_tier") };
   if (!project.projectId) {
     if (!tier)
       throw loginDenied();
-    project.projectId = await onboardUser(deps, access, tier, signal);
+    const endpoint = validCloudCodeEndpoint(asText2(first.raw.endpointUrl) || asText2(first.raw.endpoint_url));
+    project.projectId = await onboardUser(deps, access, tier, signal, metadata, endpoint);
     requireLoginProject(project.projectId);
     return project;
   }
   requireLoginProject(project.projectId);
   if (project.paidTier)
     return project;
-  const second = await loadCodeAssist(deps, access, project.projectId, signal);
+  const second = await loadCodeAssist(deps, access, project.projectId, signal, metadata);
   const secondTier = selectedLoginTier(second.raw) || tier;
   if (secondTier !== tier)
     validateLoginEligibility(first.raw, secondTier);
@@ -5576,18 +5778,36 @@ async function fetchLoginProject(deps, access, signal) {
     currentTier: loginTier(second.raw, "currentTier", "current_tier") || project.currentTier
   };
 }
-function loginResult(tokens, accountId, project) {
+function validCloudCodeEndpoint(raw) {
+  const value = raw.trim().replace(/\/+$/, "");
+  if (!value)
+    return "";
+  try {
+    const url = new URL(value);
+    const host = url.hostname.toLowerCase();
+    const trusted = host === "cloudcode-pa.googleapis.com" || host.endsWith("-cloudcode-pa.googleapis.com") || host.endsWith(".cloudcode-pa.googleapis.com") || host.endsWith("-cloudcode-pa.sandbox.googleapis.com") || host.endsWith(".cloudcode-pa.sandbox.googleapis.com");
+    if (url.protocol !== "https:" || !trusted || url.port && url.port !== "443" || url.username || url.href.includes("@") || url.search || url.hash || url.pathname !== "/")
+      return "";
+    return url.origin;
+  } catch {
+    return "";
+  }
+}
+function accountTrackOf(metadata) {
+  return metadata.account_track === "business" ? "business" : ACCOUNT_TRACK_CONSUMER;
+}
+function loginResult(tokens, accountId, project, oauthClient, extra = {}) {
   return {
     type: "oauth",
     access: tokens.access,
     expires: tokens.expires,
     refresh: packRefresh(tokens.refresh, project.projectId),
     accountId,
-    metadata: { email: accountId, ...project }
+    metadata: { email: accountId, ...project, ...oauthClient ? { [OAUTH_CLIENT_METADATA_KEY]: oauthClient } : {}, ...extra }
   };
 }
 function bindLoopback(server, port) {
-  return new Promise((resolve2, reject) => {
+  return new Promise((resolve, reject) => {
     function onError(error) {
       server.off("listening", onListening);
       reject(error);
@@ -5596,7 +5816,7 @@ function bindLoopback(server, port) {
       server.off("error", onError);
       const address = server.address();
       if (address && typeof address !== "string")
-        resolve2(address.port);
+        resolve(address.port);
       else
         reject(new Error);
     }
@@ -5628,8 +5848,8 @@ async function startLoopbackSignIn(deps, _inputs, { signal, timeoutMs = 300000 }
   });
   let delivered = false;
   let resolveDelivery;
-  const delivery = new Promise((resolve2) => {
-    resolveDelivery = resolve2;
+  const delivery = new Promise((resolve) => {
+    resolveDelivery = resolve;
   });
   const stopWaiting = () => finish(cancelled());
   const server = createServer((request, response) => {
@@ -5680,7 +5900,7 @@ async function startLoopbackSignIn(deps, _inputs, { signal, timeoutMs = 300000 }
     if (sessionSignal.aborted)
       throw new OAuthRequestError("aborted", cancelled().error);
     redirectURI = `http://localhost:${port}${OAUTH_CALLBACK_PATH}`;
-    url = buildAuthURL(deps, state, redirectURI, challenge);
+    url = _inputs?.oauth_client?.trim().toLowerCase() === "consumer" ? buildOAuthURL(deps, deps.oauthClientId, SCOPES.join(" "), state, redirectURI, challenge) : buildUnifiedAuthURL(deps, state, redirectURI, challenge);
     sessionSignal.addEventListener("abort", stopWaiting, { once: true });
   } catch (error) {
     if (server.listening)
@@ -5702,13 +5922,20 @@ async function startLoopbackSignIn(deps, _inputs, { signal, timeoutMs = 300000 }
         return cancelled();
       if ("type" in result)
         return result;
-      const tokens = await exchangeCode(deps, result.code, redirectURI, verifier, requestSignal);
+      const unified = _inputs?.oauth_client?.trim().toLowerCase() !== "consumer";
+      const tokens = unified ? await exchangeUnifiedCode(deps, result.code, redirectURI, verifier, requestSignal) : await exchangeCode(deps, result.code, redirectURI, verifier, requestSignal);
       const accountId = await fetchUserInfo(deps, tokens.access, requestSignal);
       verifiedAccount = accountId;
       await assertAccountActive(deps, accountId);
-      const project = await fetchLoginProject(deps, tokens.access, requestSignal);
+      const tokenScope = tokens.scope ?? "";
+      const metadata = unified ? {
+        [OAUTH_CLIENT_METADATA_KEY]: "unified",
+        ...tokenScope ? { scope: tokenScope, aicode_scope_granted: tokenScope.split(/\s+/).includes("https://www.googleapis.com/auth/aicode") } : {},
+        ...!tokenScope.split(/\s+/).includes("https://www.googleapis.com/auth/aicode") && tokenScope ? { account_track: "business" } : {}
+      } : undefined;
+      const project = await fetchLoginProject(deps, tokens.access, requestSignal, metadata);
       requireActive2(requestSignal);
-      return loginResult(tokens, accountId, project);
+      return loginResult(tokens, accountId, project, unified ? "unified" : undefined, metadata ?? {});
     } catch (error) {
       if (verifiedAccount && error instanceof OAuthRequestError && error.stopReason) {
         await recordAccountDenial(deps, verifiedAccount, error.status ?? 403, JSON.stringify({ error: { details: [{
@@ -5819,7 +6046,7 @@ function buildAuthHook(deps, _magpie) {
         authorize: async (inputs, options) => {
           try {
             const session = await startLoopbackSignIn(deps, inputs, options);
-            return { ...session, callback: async (_input, options2) => hostResult(await session.callback(undefined, options2)) };
+            return { ...session, callback: async (_input, options) => hostResult(await session.callback(undefined, options)) };
           } catch (error) {
             return authFailure(error, "Could not start OAuth sign-in.");
           }
@@ -5990,8 +6217,8 @@ function textList(value) {
   return Array.isArray(value) ? value.map(asText2).filter(Boolean) : [];
 }
 function int32(value) {
-  const integer2 = typeof value === "number" ? value : /^-?\d+$/.test(asText2(value)) ? Number(value) : NaN;
-  return Number.isInteger(integer2) && integer2 >= -2147483648 && integer2 <= 2147483647 ? integer2 : null;
+  const integer = typeof value === "number" ? value : /^-?\d+$/.test(asText2(value)) ? Number(value) : NaN;
+  return Number.isInteger(integer) && integer >= -2147483648 && integer <= 2147483647 ? integer : null;
 }
 function limit(value) {
   return Math.max(int32(value) ?? 0, 0);
@@ -6066,7 +6293,7 @@ function parseAliases(data, blocked) {
   const reroutes = new Map;
   const reserved = new Set;
   const deprecatedEnums = new Map;
-  const add2 = (key, target, modelEnum = "") => {
+  const add = (key, target, modelEnum = "") => {
     const alias = normalizeModelID(key);
     const id = normalizeModelID(target);
     if (!alias || !id || alias === id || blocked.has(alias))
@@ -6080,10 +6307,10 @@ function parseAliases(data, blocked) {
       deprecatedEnums.set(alias, modelEnum);
   };
   for (const [alias, target] of Object.entries(asRecord3(field2(data, "deprecatedModelReroutes")) ?? {}))
-    add2(alias, asText2(target));
+    add(alias, asText2(target));
   for (const [alias, value] of Object.entries(asRecord3(field2(data, "deprecatedModelIds")) ?? {})) {
     const entry = asRecord3(value);
-    add2(alias, asText2(field2(entry, "newModelId")), asText2(field2(entry, "newModelEnum")));
+    add(alias, asText2(field2(entry, "newModelId")), asText2(field2(entry, "newModelEnum")));
   }
   return {
     ...reserved.size ? { reservedAliases: [...reserved, ...reroutes.keys()] } : {},
@@ -6219,10 +6446,10 @@ function aicodeOutputLimits(models) {
 }
 function familyHints(variants, entries) {
   const nativeFamilies = entries.map(([id]) => id).filter((id) => Object.hasOwn(variants, id));
-  const searchDisabled2 = entries.filter(([, entry]) => entry.searches === false).map(([id]) => id);
+  const searchDisabled = entries.filter(([, entry]) => entry.searches === false).map(([id]) => id);
   return {
     nativeFamilies,
-    ...searchDisabled2.length ? { searchDisabled: searchDisabled2 } : {}
+    ...searchDisabled.length ? { searchDisabled } : {}
   };
 }
 async function discoverCCPAWithAccess(deps, auth, signal) {
@@ -6292,16 +6519,16 @@ async function discover(deps, tm, getAuth, save, accountId, { preferAICode = tru
   const changed = () => new OAuthRequestError("denied", "The stored OAuth login changed during model discovery.");
   const readVerified = async () => {
     await assertAccountActive(deps, accountId);
-    const auth2 = await getAuth();
-    if (auth2.type !== "oauth" || asText2(auth2.accountId).toLowerCase() !== accountId.trim().toLowerCase())
+    const auth = await getAuth();
+    if (auth.type !== "oauth" || asText2(auth.accountId).toLowerCase() !== accountId.trim().toLowerCase())
       throw changed();
-    return auth2;
+    return auth;
   };
   const read = async () => {
     requireActive2(signal);
-    const auth2 = await readVerified();
+    const auth = await readVerified();
     requireActive2(signal);
-    return auth2;
+    return auth;
   };
   const checkLogin = (expected) => async () => {
     const live = await read();
@@ -6473,10 +6700,10 @@ function refreshedState(state, status, project, now, tier = "", source) {
   const guards = resetGuards(state).filter((guard) => {
     if (guard.project !== project || guard.pending || !guard.confirmed)
       return true;
-    const matches2 = quota.resets.filter(({ resetId }) => resetId === guard.resetId);
-    if (matches2.length !== 1)
+    const matches = quota.resets.filter(({ resetId }) => resetId === guard.resetId);
+    if (matches.length !== 1)
       return true;
-    const [reset] = matches2;
+    const [reset] = matches;
     const lower = reset.claimable && reset.remainingCount > 0 && reset.remainingCount <= guard.maxRemaining;
     return appliesTo(guard, reset, now) && !lower;
   });
@@ -6484,7 +6711,7 @@ function refreshedState(state, status, project, now, tier = "", source) {
   const plan = quota.plan || formatPlanTier(tier) || formatPlanTier(state.model?.userTier ?? "") || usableCachedPlan(quotaForProject(state, project)?.plan);
   return {
     quota: { ...quota, project, ...source ? { source } : {}, plan, resets: quota.resets.map((reset) => {
-      const guard = confirmed.find((guard2) => appliesTo(guard2, reset, now));
+      const guard = confirmed.find((guard) => appliesTo(guard, reset, now));
       return guard ? debit(reset, guard) : reset;
     }) },
     quotaResetGuards: guards,
@@ -6763,11 +6990,11 @@ function createQuotaHooks(deps, tm, client, settings, pollMinutes = deps.pollCoo
       const requestId = crypto.randomUUID();
       const reservation = {};
       await updateState(stateDir, accountId, (state) => {
-        const reset2 = select(state);
-        const guard2 = { project, resetId: reset2.resetId, expireTime: reset2.expireTime, maxRemaining: reset2.remainingCount - 1, confirmed: false, pending: true };
-        reservation.reset = reset2;
-        reservation.guard = guard2;
-        return { quotaResetGuards: [...resetGuards(state), guard2], quotaResetRevision: (state.quotaResetRevision ?? 0) + 1 };
+        const reset = select(state);
+        const guard = { project, resetId: reset.resetId, expireTime: reset.expireTime, maxRemaining: reset.remainingCount - 1, confirmed: false, pending: true };
+        reservation.reset = reset;
+        reservation.guard = guard;
+        return { quotaResetGuards: [...resetGuards(state), guard], quotaResetRevision: (state.quotaResetRevision ?? 0) + 1 };
       });
       const { reset, guard } = reservation;
       if (!guard || !reset)
@@ -7005,29 +7232,29 @@ function searchModelRank(id) {
   return 2;
 }
 function pickSearchModel(catalog) {
-  const resolve2 = (raw) => {
+  const resolve = (raw) => {
     const base = resolveReroute(catalog ?? { reroutes: {} }, raw);
     const sent = resolveVariantModel(catalog, base, "");
     const modelEnum = asText2(catalog?.modelEnums[sent]) || (sent === base ? asText2(catalog?.modelEnums[raw]) : "");
     return { model: sent || base || raw, modelEnum };
   };
   const rankCandidates = (ids) => ids.map(normalizeModelID).filter((id) => {
-    const { model } = resolve2(id);
+    const { model } = resolve(id);
     return !searchDisabled(catalog, id) && !searchDisabled(catalog, model) && supportsNativeWebSearch(id, catalog?.models[id]?.modalities.output) && supportsNativeWebSearch(model, catalog?.models[model]?.modalities.output);
   }).sort((a, b) => searchModelRank(a) - searchModelRank(b));
   const advertised = rankCandidates(catalog?.webSearchModelIds ?? []);
   if (advertised.length)
-    return resolve2(advertised[0]);
+    return resolve(advertised[0]);
   const discovered = rankCandidates(Object.values(catalog?.models ?? {}).filter((model) => model.searches === true || supportsNativeWebSearch(model.id, model.modalities.output)).map((model) => model.id));
   if (discovered.length)
-    return resolve2(discovered[0]);
+    return resolve(discovered[0]);
   const members = rankCandidates(Object.values(catalog?.variantModels ?? {}).flatMap((levels) => Object.values(levels)));
   if (members.length)
-    return resolve2(members[0]);
+    return resolve(members[0]);
   if (catalog && (catalog.searchDisabled?.length || Object.values(catalog.models).some((m) => m.searches === false))) {
     throw new SearchRefusalError(400, "No discovered model allows web search.");
   }
-  return resolve2(DEFAULT_SEARCH_MODEL);
+  return resolve(DEFAULT_SEARCH_MODEL);
 }
 function trimSnippet(text) {
   const cleaned = text.replace(/\s+/g, " ").trim();
@@ -7044,7 +7271,7 @@ function safeHttpUrl(raw) {
     return "";
   }
 }
-function extractSearchPages(payload, limit2) {
+function extractSearchPages(payload, limit) {
   const root = asRecord3(payload);
   const candidates = Array.isArray(root?.candidates) ? root.candidates : [];
   const first = asRecord3(candidates[0]);
@@ -7066,15 +7293,15 @@ function extractSearchPages(payload, limit2) {
     for (const index of indices) {
       if (typeof index !== "number" || !Number.isInteger(index) || index < 0)
         continue;
-      const list2 = snippetsByChunk.get(index) ?? [];
-      if (!list2.includes(segmentText))
-        list2.push(segmentText);
-      snippetsByChunk.set(index, list2);
+      const list = snippetsByChunk.get(index) ?? [];
+      if (!list.includes(segmentText))
+        list.push(segmentText);
+      snippetsByChunk.set(index, list);
     }
   }
   const pages = [];
   const seen = new Set;
-  for (let i = 0;i < chunks.length && pages.length < limit2; i++) {
+  for (let i = 0;i < chunks.length && pages.length < limit; i++) {
     const web = asRecord3(asRecord3(chunks[i])?.web);
     const url = safeHttpUrl(asText2(web?.uri));
     if (!url || seen.has(url))
@@ -7088,7 +7315,7 @@ function extractSearchPages(payload, limit2) {
     return pages;
   const mdLinks = /\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g;
   for (const match of answerText.matchAll(mdLinks)) {
-    if (pages.length >= limit2)
+    if (pages.length >= limit)
       break;
     const url = safeHttpUrl(match[2]);
     if (!url || seen.has(url))
@@ -7100,7 +7327,7 @@ function extractSearchPages(payload, limit2) {
     return pages;
   const bareUrls = /https?:\/\/[^\s<>"')\]]+/g;
   for (const match of answerText.matchAll(bareUrls)) {
-    if (pages.length >= limit2)
+    if (pages.length >= limit)
       break;
     const url = safeHttpUrl(match[0].replace(/[.,;:!?]+$/, ""));
     if (!url || seen.has(url))
@@ -7135,7 +7362,7 @@ function buildSearchHook(deps, tm, scopeAuth) {
         const trimmed = asText2(query);
         if (!trimmed)
           return [];
-        const limit2 = clampCount(count);
+        const limit = clampCount(count);
         if (!ctx?.getAuth)
           throw new Error(`not signed in to ${PROVIDER_ID}`);
         const initialAuth = await ctx.getAuth();
@@ -7238,9 +7465,9 @@ function buildSearchHook(deps, tm, scopeAuth) {
             continue;
           }
           if (response.ok && !response.redirected && !response.headers.has("WWW-Authenticate")) {
-            const raw2 = await response.text();
+            const raw = await response.text();
             requireActive2(signal);
-            await recordAccountDenial(deps, accountId, response.status, raw2);
+            await recordAccountDenial(deps, accountId, response.status, raw);
             try {
               await assertAccountActive(deps, accountId);
             } catch (error) {
@@ -7248,7 +7475,7 @@ function buildSearchHook(deps, tm, scopeAuth) {
                 throw new SearchRefusalError(403, error.message);
               throw error;
             }
-            const unwrapped = unwrapAICodeBody(raw2, undefined, redact);
+            const unwrapped = unwrapAICodeBody(raw, undefined, redact);
             let parsed;
             try {
               parsed = JSON.parse(unwrapped);
@@ -7259,7 +7486,7 @@ function buildSearchHook(deps, tm, scopeAuth) {
             if (inBand) {
               throw new SearchRefusalError(inBandStatus2(inBand), "Antigravity Google Search returned an upstream error.");
             }
-            return extractSearchPages(parsed, limit2);
+            return extractSearchPages(parsed, limit);
           }
           const raw = await readErrorBody(response, signal) ?? "";
           requireActive2(signal);
@@ -7379,8 +7606,8 @@ var createPlugin = (input, deps, packageOptions) => {
           if (!flight || flight.controller.signal.aborted) {
             const controller = new AbortController;
             const run = async () => {
-              const { signal: signal2 } = controller;
-              requireActive2(signal2);
+              const { signal } = controller;
+              requireActive2(signal);
               await assertAccountActive(deps, accountId);
               const { getAuth, save } = authFor(accountId);
               const useAICode = preferAICode();
@@ -7391,22 +7618,22 @@ var createPlugin = (input, deps, packageOptions) => {
                 const snapshot = storedOAuthFor(auth, accountId);
                 if (!(error instanceof HostRenewalLockUnavailable) || !started.refreshWaiters || !snapshot)
                   throw error;
-                requireActive2(signal2);
+                requireActive2(signal);
                 if (useAICode)
-                  found = await discoverAICodeWithSnapshot(deps, tm, snapshot, accountId, signal2);
+                  found = await discoverAICodeWithSnapshot(deps, tm, snapshot, accountId, signal);
                 if (!found) {
                   if (!snapshot.access.trim() || snapshot.expires <= deps.now())
                     throw error;
-                  found = await discoverCCPAWithAccess(deps, snapshot, signal2);
+                  found = await discoverCCPAWithAccess(deps, snapshot, signal);
                 }
               }
-              requireActive2(signal2);
+              requireActive2(signal);
               await assertAccountActive(deps, accountId);
-              const discovered = found ?? await discover(deps, tm, getAuth, save, accountId, { preferAICode: useAICode, signal: signal2 });
-              await updateState(deps.stateDir, accountId, (state2) => {
-                requireActive2(signal2);
-                if (state2.accountStop)
-                  throw new AccountStoppedError(state2.accountStop.reason);
+              const discovered = found ?? await discover(deps, tm, getAuth, save, accountId, { preferAICode: useAICode, signal });
+              await updateState(deps.stateDir, accountId, (state) => {
+                requireActive2(signal);
+                if (state.accountStop)
+                  throw new AccountStoppedError(state.accountStop.reason);
                 return { model: { ...discovered, fetchedAt: deps.now() } };
               });
               return discovered.models;

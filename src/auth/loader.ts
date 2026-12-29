@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto"
 import { setTimeout as sleep } from "node:timers/promises"
 import { isDeepStrictEqual } from "node:util"
-import { AICODE_API_VERSION, CCPA_API_VERSION } from "../constants"
+import { ACCOUNT_TRACK_CONSUMER, ACCOUNT_TRACK_HEADER, AICODE_API_VERSION, CCPA_API_VERSION } from "../constants"
 import type { Deps } from "../deps"
 import { normalizeModelID, resolveReroute, resolveVariantModel, searchDisabled } from "../models/catalog"
 import { classify, errorInfoReasons, readErrorBody, redactErrorBody, safeErrorResponse } from "../protocol/errors"
@@ -260,6 +260,16 @@ export function buildLoader(deps: Deps, tm: TokenManager, opts: LoaderOptions, s
         const url = `${mode === "aicode" ? aicode : ccpa}:${route.action}${route.stream ? "?alt=sse" : ""}`
         const requestProject = project && withQuotaProject(url) ? userProjectHeaderOf(project) : ""
         const headers = { ...framed.headers, ...(requestProject ? { "X-Goog-User-Project": requestProject } : {}) }
+        const unified = auth.metadata?.oauth_client === "unified"
+        const ccpaHost = (() => {
+          try {
+            const host = new URL(deps.ccpaBase).hostname.toLowerCase().replace(/\.$/, "")
+            return host === "cloudcode-pa.googleapis.com" || host.startsWith("cloudcode-pa-") || host.endsWith("-cloudcode-pa.googleapis.com") ||
+              host.endsWith(".cloudcode-pa.googleapis.com") || host.endsWith("-cloudcode-pa.sandbox.googleapis.com") ||
+              host.endsWith(".cloudcode-pa.sandbox.googleapis.com")
+          } catch { return false }
+        })()
+        if (unified && mode === "ccpa" && ccpaHost) headers[ACCOUNT_TRACK_HEADER] = auth.metadata?.account_track === "business" ? "business" : ACCOUNT_TRACK_CONSUMER
         let authRetried = false
         let capacityRetries = 0
         let paid = false
@@ -365,6 +375,9 @@ export function buildLoader(deps: Deps, tm: TokenManager, opts: LoaderOptions, s
 
           const raw = await readErrorBody(response, signal)
           requireActive(signal)
+          if (response.status === 400 && raw && /does not match with tool call context|tool type.*does not match/i.test(raw)) {
+            signatures.invalidate(scope, identity)
+          }
           const failure = (signIn: "kept" | "expired" = "kept") => {
             const safe = safeErrorResponse(response, raw, credentials)
             if (response.status === 401) safe.headers.set(signInHeader, signIn)

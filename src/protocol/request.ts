@@ -252,6 +252,36 @@ function systemInstruction(value: unknown): unknown {
   return texts.length ? { ...instruction, role: "user", parts: [{ text: texts.join("\n\n") }] } : undefined
 }
 
+function claude56Model(model: string): boolean {
+  const normalized = model.trim().toLowerCase().replace(/^.*\//, "")
+  return /^(?:claude-)?(?:opus|sonnet)-5-[56](?:[-\[].*)?$/.test(normalized) ||
+    /^(?:claude-)?fable-[a-z0-9][a-z0-9._-]*(?:\[.*\])?$/.test(normalized)
+}
+
+function structuredOutputInstruction(schema: unknown): string {
+  if (!schema || typeof schema !== "object") return "You must format your entire response as a valid JSON object. Do not include any explanations, markdown code blocks (such as ```json), or any text outside of the JSON object."
+  return `You must format your entire response as valid JSON that conforms strictly to the following JSON schema:\nJSON Schema:\n${JSON.stringify(schema)}\nDo not include any explanations, markdown code blocks (such as \`\`\`json), or any text outside of the JSON object.`
+}
+
+function prepareClaudeStructuredOutput(request: JSONRecord, model: string): void {
+  if (!claude56Model(model)) return
+  const config = asRecord(request.generationConfig)
+  if (!config) return
+  const schema = config.responseSchema ?? config.responseJsonSchema
+  if (schema == null) return
+  const instruction = structuredOutputInstruction(schema)
+  const current = asRecord(request.systemInstruction)
+  const parts = Array.isArray(current?.parts) ? current.parts.filter((part) => asRecord(part)?.text !== undefined) : []
+  request.systemInstruction = { ...(current ?? { role: "user" }), role: "user", parts: [...parts, { text: instruction }] }
+  const next = { ...config }
+  for (const key of ["responseSchema", "responseJsonSchema", "responseMimeType"]) delete next[key]
+  request.generationConfig = next
+  const calling = asRecord(asRecord(request.toolConfig)?.functionCallingConfig)
+  if (calling && ["ANY", "VALIDATED", 2, 4].some((mode) => calling.mode === mode)) {
+    request.toolConfig = { ...asRecord(request.toolConfig), functionCallingConfig: { ...calling, mode: "AUTO" } }
+  }
+}
+
 function positiveLimit(value: unknown): number | undefined {
   return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : undefined
 }
@@ -333,6 +363,7 @@ function geminiRequest(input: FrameInput, mode: "aicode" | "ccpa", envelope?: Ag
   if (isClaudeModel(input.model)) fillClaudeToolIDs(request.contents)
   normalizeGeneration(request, input)
   defaultClaudeToolMode(request, input, mode)
+  prepareClaudeStructuredOutput(request, input.model)
   return orderObjectKeys(request, agentRequestOrder)
 }
 

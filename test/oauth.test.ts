@@ -1,9 +1,9 @@
 import { afterEach, beforeEach, expect, test } from "bun:test"
 import { createServer, type IncomingHttpHeaders, type Server } from "node:http"
 import type { AddressInfo } from "node:net"
-import { buildAuthURL, exchangeCode, fetchLoginProject, loadCodeAssist, startLoopbackSignIn } from "../src/auth/oauth"
+import { buildAuthURL, buildUnifiedAuthURL, exchangeCode, exchangeUnifiedCode, fetchLoginProject, loadCodeAssist, onboardUser, startLoopbackSignIn, validCloudCodeEndpoint } from "../src/auth/oauth"
 import { packRefresh, refreshTokens, splitRefresh } from "../src/auth/token"
-import { SCOPES } from "../src/constants"
+import { ACCOUNT_TRACK_HEADER, FLEXIBLE_API_SCOPE, SCOPES, UNIFIED_OAUTH_CLIENT_ID } from "../src/constants"
 import { type Deps, userAgentOf } from "../src/deps"
 
 type RequestRecord = {
@@ -104,7 +104,7 @@ function callbackURL(authURL: string, params: Record<string, string> = {}): URL 
   return target
 }
 
-test("the authorization URL requests the exact scopes and offline PKCE consent without the secret", () => {
+test("the legacy authorization URL requests the exact scopes and offline PKCE consent without the secret", () => {
   const url = new URL(buildAuthURL(deps, "fixture-state", redirectURI, "fixture-challenge"))
 
   expect(`${url.origin}${url.pathname}`).toBe(deps.authURL)
@@ -119,6 +119,12 @@ test("the authorization URL requests the exact scopes and offline PKCE consent w
     code_challenge: "fixture-challenge",
     code_challenge_method: "S256",
   })
+})
+
+test("Unified authorization uses the flexible-api scope and Unified client", () => {
+  const url = new URL(buildUnifiedAuthURL(deps, "fixture-state", redirectURI, "fixture-challenge"))
+  expect(url.searchParams.get("client_id")).toBe(UNIFIED_OAUTH_CLIENT_ID)
+  expect(url.searchParams.get("scope")).toBe(FLEXIBLE_API_SCOPE)
 })
 
 test("code exchange uses the configured client, verifier and request-time expiration", async () => {
@@ -173,6 +179,83 @@ test("refresh reports returned scope and retains the verified token if none is r
     refresh_token: "existing-refresh", scope: "requested-scope",
   })
   expect(requests[0].headers["user-agent"]).toBe(userAgentOf())
+})
+
+test("Unified exchange records explicit scopes, falls back only for scope refusal, and selects the matching client", async () => {
+  let call = 0
+  route = () => {
+    call++
+    return call === 1 ? { json: { access_token: "narrow-access", refresh_token: "unified-refresh", expires_in: 3600, scope: FLEXIBLE_API_SCOPE } }
+      : { json: { access_token: "unified-access", refresh_token: "unified-refresh", expires_in: 3600, scope: SCOPES.join(" ") } }
+  }
+  const tokens = await exchangeUnifiedCode(deps, "fixture-code", redirectURI, "fixture-verifier")
+  expect(tokens).toMatchObject({ access: "unified-access", refresh: "unified-refresh", oauthClient: "unified" })
+  expect(Object.fromEntries(new URLSearchParams(requests[0].body))).toMatchObject({
+    client_id: UNIFIED_OAUTH_CLIENT_ID, grant_type: "authorization_code",
+  })
+  expect(new URLSearchParams(requests[1].body).get("scope")).toBe(SCOPES.join(" "))
+  expect(tokens.scope).toContain("/auth/cloud-platform")
+  expect(validCloudCodeEndpoint("https://daily-cloudcode-pa.googleapis.com:443/")).toBe("https://daily-cloudcode-pa.googleapis.com")
+  expect(validCloudCodeEndpoint("https://cloudcode-pa.googleapis.com:8443")).toBe("")
+  expect(validCloudCodeEndpoint("https://cloudcode-pa-regional.googleapis.com")).toBe("")
+  expect(validCloudCodeEndpoint("https://cloudcode-pa.googleapis.com.")).toBe("")
+  expect(validCloudCodeEndpoint("https://cloudcode-pa.googleapis.com.evil.example")).toBe("")
+})
+
+test("dynamic onboarding endpoint is used only after validation and receives Unified account track", async () => {
+  const seen: { url: string; headers: Headers; body?: string }[] = []
+  deps.fetch = async (input, init) => {
+    seen.push({ url: String(input), headers: new Headers(init?.headers), body: init?.body as string | undefined })
+    return Response.json({ done: true, response: { cloudaicompanionProject: "new-project" } })
+  }
+  expect(await onboardUser(deps, "fixture-access", "fixture-tier", undefined, { oauth_client: "unified" },
+    "https://eu-cloudcode-pa.googleapis.com")).toBe("new-project")
+  expect(seen[0].url).toBe("https://eu-cloudcode-pa.googleapis.com/v1internal:onboardUser")
+  expect(seen[0].headers.get(ACCOUNT_TRACK_HEADER)).toBe("consumer")
+  expect(JSON.parse(seen[0].body!)).toEqual({ tierId: "fixture-tier", metadata: { ideType: "ANTIGRAVITY" } })
+})
+
+test.each([404, 405, 501] as const)("dynamic onboarding HTTP %i falls back to the daily endpoint", async (status) => {
+  const seen: string[] = []
+  deps.fetch = async (input, init) => {
+    const url = String(input)
+    seen.push(url)
+    if (url === "https://regional-cloudcode-pa.googleapis.com/v1internal:onboardUser") {
+      return new Response(JSON.stringify({ error: { code: status } }), { status, headers: { "Content-Type": "application/json" } })
+    }
+    if (url === `${origin}/v1internal:onboardUser`) return Response.json({ done: true, response: { cloudaicompanionProject: "daily-project" } })
+    throw new Error(`unexpected fixture URL: ${url}`)
+  }
+  expect(await onboardUser(deps, "fixture-access", "fixture-tier", undefined, { oauth_client: "unified" },
+    "https://regional-cloudcode-pa.googleapis.com")).toBe("daily-project")
+  expect(seen).toEqual([
+    "https://regional-cloudcode-pa.googleapis.com/v1internal:onboardUser",
+    `${origin}/v1internal:onboardUser`,
+  ])
+})
+
+test("dynamic onboarding in-band unsupported RPC falls back once, but other errors do not", async () => {
+  const seen: string[] = []
+  deps.fetch = async (input) => {
+    const url = String(input)
+    seen.push(url)
+    if (url === "https://regional-cloudcode-pa.googleapis.com/v1internal:onboardUser") {
+      return Response.json({ error: { code: 12, status: "UNIMPLEMENTED" } })
+    }
+    if (url === `${origin}/v1internal:onboardUser`) return Response.json({ done: true, response: { cloudaicompanionProject: "daily-project" } })
+    throw new Error(`unexpected fixture URL: ${url}`)
+  }
+  expect(await onboardUser(deps, "fixture-access", "fixture-tier", undefined, { oauth_client: "unified" },
+    "https://regional-cloudcode-pa.googleapis.com")).toBe("daily-project")
+  expect(seen).toHaveLength(2)
+
+  deps.fetch = async (input) => {
+    seen.push(String(input))
+    return Response.json({ error: { code: 403, status: "PERMISSION_DENIED" } })
+  }
+  await expect(onboardUser(deps, "fixture-access", "fixture-tier", undefined, { oauth_client: "unified" },
+    "https://regional-cloudcode-pa.googleapis.com")).rejects.toMatchObject({ status: 200, responseCode: 403 })
+  expect(seen).toHaveLength(3)
 })
 
 test("packed refresh and project fields round-trip and bare tokens stay bare", () => {
@@ -385,11 +468,12 @@ test("a callback replayed before the host waits is exchanged once on the actual 
 
     expect(await session.callback()).toEqual({
       type: "oauth", accountId: "user@example.test", access: "issued-access", refresh: "issued-refresh|account-project",
-      expires: NOW + 3_600_000, metadata: { email: "user@example.test", projectId: "account-project", paidTier: "", currentTier: "" },
+      expires: NOW + 3_600_000, metadata: { email: "user@example.test", projectId: "account-project", paidTier: "", currentTier: "",
+        oauth_client: "unified", scope: SCOPES.join(" "), aicode_scope_granted: true },
     })
-    expect(requests.map(({ path }) => path)).toEqual(["/token", "/userinfo", projectPath, projectPath])
+    expect(requests.map(({ path }) => path)).toEqual(["/token", "/token", "/userinfo", projectPath, projectPath])
     expect(new URLSearchParams(requests[0].body).get("redirect_uri")).toBe(advertised.href)
-    expect(requests[1].headers.authorization).toBe("Bearer issued-access")
+    expect(requests[2].headers.authorization).toBe("Bearer issued-access")
   } finally {
     controller.abort()
     await close(blocker)

@@ -1,10 +1,10 @@
 import { randomUUID } from "node:crypto"
 import { isDeepStrictEqual } from "node:util"
-import { AICODE_SCOPE, AICODE_SCOPE_COOLDOWN_MS, AICODE_TOKEN_MAX_TTL_S, TOKEN_SAFETY_WINDOW_MS } from "../constants"
+import { AICODE_SCOPE, AICODE_SCOPE_COOLDOWN_MS, AICODE_TOKEN_MAX_TTL_S, SCOPES, TOKEN_SAFETY_WINDOW_MS, UNIFIED_BUSINESS_SCOPES } from "../constants"
 import type { Deps } from "../deps"
 import { assertAccountActive, recordAccountDenial } from "../storage/account-guard"
 import { readStateForNetwork, updateState } from "../storage/state"
-import { OAuthRequestError, packRefresh, refreshTokens, requireActive, splitRefresh, type AuthOptions, type Tokens } from "./token"
+import { OAuthRequestError, packRefresh, refreshTokensForMetadata, requireActive, splitRefresh, type AuthOptions, type Tokens } from "./token"
 
 export { packRefresh, splitRefresh } from "./token"
 
@@ -201,7 +201,15 @@ export function createTokenManager(deps: Deps, stateDir: string, withRenewal: Wi
     // Protect that acquisition before awaiting fetch, not after reading its body.
     protectAccepted?.()
     const exchangeSignal = protectAccepted ? acquisition : AbortSignal.any([signal, acquisition])
-    const result = await refreshTokens(deps, refreshToken, { signal: exchangeSignal, scope }).then(
+    const metadata = before.metadata
+    const unified = metadata?.oauth_client === "unified"
+    const requestedScope = scope ?? (unified
+      ? (metadata?.account_track === "business" || metadata?.aicode_scope_granted === false ? UNIFIED_BUSINESS_SCOPES.join(" ") : SCOPES.join(" "))
+      : undefined)
+    const result = await refreshTokensForMetadata(deps, refreshToken, metadata, { signal: exchangeSignal, scope: requestedScope }).catch(async (error: unknown) => {
+      if (!unified || scope || !(error instanceof OAuthRequestError) || !["scope", "unified_scope"].includes(error.kind)) throw error
+      return refreshTokensForMetadata(deps, refreshToken, metadata, { signal: exchangeSignal, scope: UNIFIED_BUSINESS_SCOPES.join(" ") })
+    }).then(
       (tokens) => ({ tokens }), (error: unknown) => ({ error }),
     )
     const committing = protectAccepted !== undefined
@@ -418,10 +426,11 @@ export function createTokenManager(deps: Deps, stateDir: string, withRenewal: Wi
           }
           const { aicodeCooldownUntil } = await readStateForNetwork(stateDir, key)
           const current = await currentAuth(key, login, getAuth, signal)
+          const unified = current.metadata?.oauth_client === "unified"
           const cached = cachedScope(login, aicodeCooldownUntil)
           if (cached) return cached
           const result = await exchange(key, login, getAuth, current, signal, AICODE_SCOPE).catch(async (error: unknown) => {
-            if (!(error instanceof OAuthRequestError) || error.kind !== "scope" || error.stopReason) throw error
+            if (!(error instanceof OAuthRequestError) || error.kind !== "scope" && !(unified && error.kind === "unified_scope") || error.stopReason) throw error
             const until = deps.now() + AICODE_SCOPE_COOLDOWN_MS
             await setCooldown(key, login, getAuth, signal, until, current.refresh)
             return { until }

@@ -48,6 +48,9 @@ function expiringCache<Value>(now: () => number, max = SIGNATURE_CACHE_MAX, ttl 
       return entry.value
     },
     forget(key: string) { cache.delete(key) },
+    forgetMatching(predicate: (key: string) => boolean) {
+      for (const key of cache.keys()) if (predicate(key)) cache.delete(key)
+    },
   }
 }
 
@@ -100,6 +103,10 @@ function hasAnyCallField(part: JSONRecord): boolean {
   return callFields.some((field) => asRecord(part[field]) !== undefined)
 }
 
+function hasServerSideToolField(part: JSONRecord): boolean {
+  return ["toolCall", "tool_call", "toolResponse", "tool_response"].some((field) => asRecord(part[field]) !== undefined)
+}
+
 function rewriteSignatures<Body>(body: Body, visit: (part: JSONRecord, clean: JSONRecord, role: unknown) => void, claude = false): Body {
   const record = asRecord(body)
   if (!record) return body
@@ -110,6 +117,9 @@ function rewriteSignatures<Body>(body: Body, visit: (part: JSONRecord, clean: JS
       const part = asRecord(value)
       if (!part) return [value]
       const { thoughtSignature: _camel, thought_signature: _snake, ...clean } = part
+      if (hasServerSideToolField(part)) {
+        return [clean]
+      }
       visit(part, clean, history ? content.role : undefined)
       if (claude && !realSignature(clean)) {
         const carrier = (_camel !== undefined || _snake !== undefined) &&
@@ -223,6 +233,12 @@ export function createSignatureReplay(now: () => number) {
     if (unsignedCall !== undefined) return { cache: unsigned, observed: unsignedCall }
   }
   return {
+    invalidate(scope?: readonly string[], context?: SignatureContext) {
+      const owned = replayScope(scope, context)
+      if (!owned) return
+      const prefix = JSON.stringify(owned).slice(0, -1)
+      for (const cache of [signed, unsigned, textParts]) cache.forgetMatching((key) => key.startsWith(prefix))
+    },
     apply(body: JSONRecord, scope?: readonly string[], context?: SignatureContext): JSONRecord {
       const claude = targetsClaude(scope, context)
       scope = replayScope(scope, context)
@@ -239,6 +255,7 @@ export function createSignatureReplay(now: () => number) {
       const results = new Map<string, MatchedPart | undefined>()
       const callCandidates: CallCandidate[] = []
       const request = rewriteSignatures(body, (part, clean, role) => {
+        if (hasServerSideToolField(part)) return
         if (role === "model" && !hasAnyCallField(part)) {
           const sig = realSignature(part)
           if (sig && textParts.recall(keyOf(scope, digestOf(clean))) === sig) clean.thoughtSignature = sig
@@ -340,6 +357,10 @@ export function createSignatureReplay(now: () => number) {
               }
               const { thoughtSignature: _camel, thought_signature: _snake, ...clean } = part
               const sig = realSignature(part)
+              if (hasServerSideToolField(part)) {
+                segments.delete(key)
+                continue
+              }
               if (hasAnyCallField(part)) {
                 segments.delete(key)
                 for (const field of callFields) {

@@ -22,12 +22,12 @@ let deps: Deps
 let hits: Hit[]
 let handle: (hit: Hit) => Response | Promise<Response>
 
-function login(accountId = account): StoredAuth {
+function login(accountId = account, metadata: StoredAuth["metadata"] = { paidTier: "fixture-tier" }): StoredAuth {
   return { type: "oauth", accountId, access: "fixture-broad", refresh: "fixture-refresh|quota-project", expires: now + 3_600_000,
-    metadata: { paidTier: "fixture-tier" } }
+    metadata }
 }
 
-function plugin({ prefer = true, auth = login() } = {}) {
+function plugin({ prefer = true, auth = login(), overrides = {} }: { prefer?: boolean; auth?: StoredAuth; overrides?: Partial<Deps> } = {}) {
   const saved: StoredAuth[] = []
   let current: StoredAuth | undefined = auth
   const hooks = createPlugin({ directory, magpie: {
@@ -35,7 +35,7 @@ function plugin({ prefer = true, auth = login() } = {}) {
   }, client: { auth: {
     lock: async (_opts: unknown, work: (auth: unknown) => Promise<void>) => work(structuredClone(current)),
     set: async ({ body }: { body: StoredAuth }) => { saved.push(body); current = body },
-  } } }, { ...deps, useAICode: prefer })
+  } } }, { ...deps, ...overrides, useAICode: prefer })
   return {
     saved,
     replace(auth: StoredAuth | undefined) { current = auth },
@@ -174,6 +174,27 @@ test("cooldown selects the configured CCPA base and never the production fallbac
     model, project: "quota-project", userAgent: "antigravity", request: { ...input, ...agentMetadata(framed.request, "MODEL_CARBON") }, requestType: "agent",
     requestId: `agent/${framed.request.labels.cascade_id}/${now}/${framed.request.labels.trajectory_id}/1`,
   })
+})
+
+test("Unified CCPA requests carry account track only for trusted Cloud Code endpoints", async () => {
+  const trusted = "https://cloudcode-pa.googleapis.com/cc/"
+  const rewriteFetch = (input: string | URL | Request, init?: RequestInit) => {
+    const url = new URL(String(input))
+    return fetch(`${server.url.origin}${url.pathname}${url.search}`, init)
+  }
+  const loader = await plugin({ prefer: false, auth: login(account, { paidTier: "fixture-tier", oauth_client: "unified" }),
+    overrides: { ccpaBase: trusted, fetch: rewriteFetch } }).load()
+  await (await loader.fetch(target(), post())).text()
+  expect(hits[0].headers.get("x-aicode-account-track")).toBe("consumer")
+
+  const aicode = await plugin({ prefer: true, auth: login(account, { paidTier: "fixture-tier", oauth_client: "unified" }) }).load()
+  await (await aicode.fetch(target(), post())).text()
+  expect(hits.at(-1)?.headers.get("x-aicode-account-track")).toBeNull()
+
+  const custom = await plugin({ prefer: false, auth: login(account, { paidTier: "fixture-tier", oauth_client: "unified" }),
+    overrides: { ccpaBase: "https://proxy.example.test/cc/", fetch: rewriteFetch } }).load()
+  await (await custom.fetch(target(), post())).text()
+  expect(hits.at(-1)?.headers.get("x-aicode-account-track")).toBeNull()
 })
 
 test("a scope-less successful grant selects CCPA; an HTTP policy denial does not", async () => {

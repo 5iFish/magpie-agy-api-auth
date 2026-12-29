@@ -9,23 +9,40 @@ export interface Tokens {
 
 export interface TokenResponse extends Tokens {
   scope?: string
+  oauthClient?: string
 }
 
 export type TokenGrant =
-  | { type: "authorization_code"; code: string; redirectURI: string; verifier: string }
-  | { type: "refresh_token"; refreshToken: string; scope?: string }
+  | { type: "authorization_code"; code: string; redirectURI: string; verifier: string; clientId?: string; clientSecret?: string; oauthClient?: string; scope?: string }
+  | { type: "refresh_token"; refreshToken: string; scope?: string; clientId?: string; clientSecret?: string; oauthClient?: string }
 
 export type AuthOptions = { signal?: AbortSignal }
 export type AuthFailure = { type: "failed"; error: string }
 type JSONRecord = Record<string, unknown>
 type Service = "Token endpoint" | "UserInfo" | "Project discovery" | "Project onboarding"
-type ErrorKind = "invalid_grant" | "scope" | "client" | "transient" | "denied" | "invalid_response" | "aborted"
+type ErrorKind = "invalid_grant" | "scope" | "unified_scope" | "client" | "transient" | "denied" | "invalid_response" | "aborted"
 
 export class OAuthRequestError extends Error {
-  constructor(readonly kind: ErrorKind, message: string, readonly status?: number, readonly stopReason?: string, readonly terminalGrant = false) {
+  constructor(
+    readonly kind: ErrorKind, message: string, readonly status?: number, readonly stopReason?: string,
+    readonly terminalGrant = false, readonly responseCode?: number,
+  ) {
     super(message)
     this.name = "OAuthRequestError"
   }
+}
+
+function responseCodeOf(data: JSONRecord | undefined): number | undefined {
+  const error = asRecord(data?.error) ?? asRecord(asRecord(data?.response)?.error)
+  const rawCode = error?.code
+  if (typeof rawCode === "number" && Number.isInteger(rawCode)) {
+    return ({ 3: 400, 5: 404, 7: 403, 8: 429, 12: 501, 13: 500, 14: 503, 16: 401 } as Record<number, number>)[rawCode] ?? rawCode
+  }
+  const status = asText(error?.status).toUpperCase()
+  if (status === "NOT_FOUND") return 404
+  if (status === "METHOD_NOT_ALLOWED") return 405
+  if (status === "UNIMPLEMENTED") return 501
+  return undefined
 }
 
 export function authFailure(error: unknown, fallback: string): AuthFailure {
@@ -55,17 +72,19 @@ function requestError(service: Service, status: number, code: unknown, data?: un
   const stopReason = accountStopReason(status, body)
   const reasons = errorInfoReasons(body)
   const scopeReason = reasons.includes("ACCESS_TOKEN_SCOPE_INSUFFICIENT")
+  const unifiedScopeRefusal = ["org_internal", "access_denied", "policy_enforced", "restricted_client",
+    "access_not_configured", "admin_policy_enforced", "insufficient_scope_authorize"].includes(String(code).toLowerCase())
   const policy = reasons.some((reason) => STRICT_DENIAL_REASONS.has(reason) && reason !== "INSUFFICIENT_SCOPE")
   const scope = !stopReason && !policy && (scopeReason || code === "invalid_scope" || code === "insufficient_scope")
   const transient = !stopReason && !scope && (status === 408 || status === 429 || status >= 500)
-  const kind: ErrorKind = stopReason ? "denied" : scope ? "scope" : transient ? "transient" :
+  const kind: ErrorKind = stopReason ? "denied" : !policy && [400, 403].includes(status) && unifiedScopeRefusal ? "unified_scope" : scope ? "scope" : transient ? "transient" :
     service === "Token endpoint" && code === "invalid_grant" ? "invalid_grant" :
       service === "Token endpoint" && (code === "invalid_client" || code === "unauthorized_client" || status === 401) ? "client" : "denied"
   const message = stopReason ? `${service} refused the account.` : scope ? `${service} refused the requested OAuth scope.` :
     transient ? `${service} is temporarily unavailable.` :
       service === "Token endpoint" && code === "invalid_grant" ? "The OAuth grant was rejected by the configured client." :
         service === "Token endpoint" && (code === "invalid_client" || code === "unauthorized_client" || status === 401) ? "The configured OAuth client was not accepted." : `${service} denied the request.`
-  return new OAuthRequestError(kind, message, status, stopReason)
+  return new OAuthRequestError(kind, message, status, stopReason, false, responseCodeOf(data))
 }
 
 function terminalGrant(status: number, data: JSONRecord | undefined): boolean {
@@ -113,7 +132,7 @@ export async function requestJSON(
   if (!response.ok || data?.error || nested || rootReasons.some((reason) => STRICT_DENIAL_REASONS.has(reason) || reason === "ACCESS_TOKEN_SCOPE_INSUFFICIENT")) {
     if (service === "Token endpoint" && terminalGrant(status, data)) {
       const client = data?.error === "invalid_client" || data?.error === "unauthorized_client"
-      throw new OAuthRequestError(client ? "client" : "invalid_grant", "The OAuth grant is no longer valid. Sign in again.", status, undefined, true)
+    throw new OAuthRequestError(client ? "client" : "invalid_grant", "The OAuth grant is no longer valid. Sign in again.", status, undefined, true)
     }
     throw requestError(service, status, data?.error ?? nested, data)
   }
@@ -123,12 +142,15 @@ export async function requestJSON(
 
 export async function requestToken(deps: Deps, grant: TokenGrant, signal?: AbortSignal): Promise<TokenResponse> {
   requireActive(signal)
-  const form = new URLSearchParams({ client_id: requireClientId(deps), grant_type: grant.type })
-  if (deps.oauthClientSecret) form.set("client_secret", deps.oauthClientSecret)
+  const clientId = grant.clientId?.trim() || requireClientId(deps)
+  const clientSecret = grant.clientSecret ?? deps.oauthClientSecret
+  const form = new URLSearchParams({ client_id: clientId, grant_type: grant.type })
+  if (clientSecret) form.set("client_secret", clientSecret)
   if (grant.type === "authorization_code") {
     form.set("code", grant.code)
     form.set("redirect_uri", grant.redirectURI)
     form.set("code_verifier", grant.verifier)
+    if (grant.scope) form.set("scope", grant.scope)
   } else {
     if (!grant.refreshToken.trim() || grant.refreshToken.includes("|")) {
       throw new OAuthRequestError("invalid_grant", "A raw OAuth refresh token is required.")
@@ -139,7 +161,12 @@ export async function requestToken(deps: Deps, grant: TokenGrant, signal?: Abort
   const started = deps.now()
   const data = await requestJSON(deps, "Token endpoint", deps.tokenURL, {
     method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded", ...(grant.type === "refresh_token" && grant.scope ? { "User-Agent": deps.userAgent } : {}) }, body: form.toString(),
-  }, signal)
+  }, signal).catch((error: unknown) => {
+    if (error instanceof OAuthRequestError && error.kind === "unified_scope" && grant.oauthClient !== "unified") {
+      throw new OAuthRequestError("denied", "Token endpoint denied the request.", error.status)
+    }
+    throw error
+  })
   const access = asText(data.access_token)
   const refresh = asText(data.refresh_token) || (grant.type === "refresh_token" ? grant.refreshToken : "")
   const lifetime = typeof data.expires_in === "number" ? data.expires_in : Number(asText(data.expires_in))
@@ -151,13 +178,24 @@ export async function requestToken(deps: Deps, grant: TokenGrant, signal?: Abort
   if (!access || !refresh || refresh.includes("|") || !Number.isFinite(expires) || expires <= started) {
     throw new OAuthRequestError("invalid_response", "Token endpoint returned incomplete OAuth credentials.")
   }
-  return { access, refresh, expires, ...(scope === undefined ? {} : { scope }) }
+  const grantedScope = scope === undefined && grant.oauthClient === "unified" ? grant.scope : scope
+  return { access, refresh, expires, ...(grantedScope === undefined ? {} : { scope: grantedScope }), ...(grant.oauthClient ? { oauthClient: grant.oauthClient } : {}) }
 }
 
 export function refreshTokens(
   deps: Deps, refreshToken: string, { signal, scope }: AuthOptions & { scope?: string } = {},
 ): Promise<TokenResponse> {
   return requestToken(deps, { type: "refresh_token", refreshToken, scope }, signal)
+}
+
+export function refreshTokensForMetadata(
+  deps: Deps, refreshToken: string, metadata: Record<string, unknown> | undefined,
+  { signal, scope }: AuthOptions & { scope?: string } = {},
+): Promise<TokenResponse> {
+  const unified = metadata?.oauth_client === "unified"
+  const clientId = unified ? deps.unifiedOAuthClientId : undefined
+  const clientSecret = unified ? deps.unifiedOAuthClientSecret : undefined
+  return requestToken(deps, { type: "refresh_token", refreshToken, scope, clientId, clientSecret, oauthClient: unified ? "unified" : undefined }, signal)
 }
 
 export function splitRefresh(packed: string): { refreshToken: string; projectId: string } {

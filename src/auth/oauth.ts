@@ -1,13 +1,16 @@
 import { createServer, type Server, type ServerResponse } from "node:http"
 import { setTimeout as sleep } from "node:timers/promises"
-import { CCPA_API_VERSION, OAUTH_CALLBACK_PATH, OAUTH_CALLBACK_PORT, SCOPES } from "../constants"
+import {
+  ACCOUNT_TRACK_CONSUMER, ACCOUNT_TRACK_HEADER, CCPA_API_VERSION, FLEXIBLE_API_SCOPE, OAUTH_CALLBACK_PATH, OAUTH_CALLBACK_PORT,
+  OAUTH_CLIENT_METADATA_KEY, SCOPES, UNIFIED_BUSINESS_SCOPES, UNIFIED_OAUTH_CLIENT_ID, UNIFIED_OAUTH_CLIENT_SECRET,
+} from "../constants"
 import type { Deps } from "../deps"
 import { AccountStoppedError, assertAccountActive, recordAccountDenial } from "../storage/account-guard"
 import { AccountStateUnavailableError } from "../storage/state"
 import { generatePKCE } from "./pkce"
 import {
-  asRecord, asText, authFailure, OAuthRequestError, packRefresh, requestJSON, requestToken, requireActive, requireClientId,
-  type AuthFailure, type AuthOptions, type Tokens,
+  asRecord, asText, authFailure, OAuthRequestError, packRefresh, requestJSON, requestToken, refreshTokensForMetadata, requireActive, requireClientId,
+  type AuthFailure, type AuthOptions, type TokenResponse, type Tokens,
 } from "./token"
 
 export type { Tokens } from "./token"
@@ -21,7 +24,7 @@ interface ProjectDetails {
 export interface LoginResult extends Tokens {
   type: "oauth"
   accountId: string
-  metadata: ProjectDetails & { email: string }
+  metadata: ProjectDetails & { email: string; oauth_client?: string; scope?: string; aicode_scope_granted?: boolean; account_track?: string }
 }
 
 type Delivery = { code: string } | AuthFailure
@@ -35,7 +38,17 @@ interface SignInSession {
 }
 
 export function buildAuthURL(deps: Deps, state: string, redirectURI: string, challenge: string): string {
-  const clientId = requireClientId(deps)
+  return buildOAuthURL(deps, deps.oauthClientId, SCOPES.join(" "), state, redirectURI, challenge)
+}
+
+export function buildUnifiedAuthURL(deps: Deps, state: string, redirectURI: string, challenge: string): string {
+  return buildOAuthURL(deps, deps.unifiedOAuthClientId?.trim() || UNIFIED_OAUTH_CLIENT_ID,
+    FLEXIBLE_API_SCOPE,
+    state, redirectURI, challenge)
+}
+
+function buildOAuthURL(deps: Deps, configuredClientID: string, scope: string, state: string, redirectURI: string, challenge: string): string {
+  const clientId = configuredClientID.trim() || requireClientId(deps)
   let url: URL
   try {
     url = new URL(deps.authURL)
@@ -44,7 +57,7 @@ export function buildAuthURL(deps: Deps, state: string, redirectURI: string, cha
     throw new OAuthRequestError("client", "The OAuth authorization URL is invalid.")
   }
   for (const [key, value] of Object.entries({
-    client_id: clientId, response_type: "code", access_type: "offline", prompt: "consent", scope: SCOPES.join(" "),
+    client_id: clientId, response_type: "code", access_type: "offline", prompt: "consent", scope,
     redirect_uri: redirectURI, state, code_challenge: challenge, code_challenge_method: "S256",
   })) url.searchParams.set(key, value)
   return url.href
@@ -53,6 +66,37 @@ export function buildAuthURL(deps: Deps, state: string, redirectURI: string, cha
 export async function exchangeCode(deps: Deps, code: string, redirectURI: string, verifier: string, signal?: AbortSignal): Promise<Tokens> {
   const { access, refresh, expires } = await requestToken(deps, { type: "authorization_code", code, redirectURI, verifier }, signal)
   return { access, refresh, expires }
+}
+
+export async function exchangeUnifiedCode(
+  deps: Deps, code: string, redirectURI: string, verifier: string, signal?: AbortSignal,
+): Promise<TokenResponse> {
+  let token: Awaited<ReturnType<typeof requestToken>>
+  try {
+    token = await requestToken(deps, {
+    type: "authorization_code", code, redirectURI, verifier,
+    clientId: deps.unifiedOAuthClientId?.trim() || UNIFIED_OAUTH_CLIENT_ID,
+    clientSecret: deps.unifiedOAuthClientSecret ?? UNIFIED_OAUTH_CLIENT_SECRET,
+    oauthClient: "unified",
+    }, signal)
+  } catch (error) {
+    if (!(error instanceof OAuthRequestError) || !["scope", "unified_scope"].includes(error.kind)) throw error
+    token = await requestToken(deps, {
+      type: "authorization_code", code, redirectURI, verifier,
+      clientId: deps.unifiedOAuthClientId?.trim() || UNIFIED_OAUTH_CLIENT_ID,
+      clientSecret: deps.unifiedOAuthClientSecret ?? UNIFIED_OAUTH_CLIENT_SECRET,
+      oauthClient: "unified", scope: UNIFIED_BUSINESS_SCOPES.join(" "),
+    }, signal)
+  }
+  let { access, refresh, expires, scope } = token
+  if (refresh && !scope?.split(/\s+/).includes("https://www.googleapis.com/auth/cloud-platform")) {
+    const broad = await refreshTokensForMetadata(deps, refresh, { oauth_client: "unified" }, { scope: SCOPES.join(" "), signal })
+    access = broad.access
+    refresh = broad.refresh
+    expires = broad.expires
+    scope = broad.scope
+  }
+  return { access, refresh, expires, ...(scope === undefined ? {} : { scope }), oauthClient: "unified" }
 }
 
 export async function fetchUserInfo(deps: Deps, access: string, signal?: AbortSignal): Promise<string> {
@@ -66,8 +110,8 @@ export async function fetchUserInfo(deps: Deps, access: string, signal?: AbortSi
   return email
 }
 
-function codeAssistBase(deps: Deps): string {
-  return `${deps.ccpaBase.replace(/\/+$/, "")}/${CCPA_API_VERSION}`
+function codeAssistBase(deps: Deps, endpoint?: string): string {
+  return `${(endpoint?.trim() || deps.ccpaBase).replace(/\/+$/, "")}/${CCPA_API_VERSION}`
 }
 
 function projectIdOf(value: unknown): string {
@@ -75,10 +119,13 @@ function projectIdOf(value: unknown): string {
 }
 
 export async function loadCodeAssist(
-  deps: Deps, access: string, project?: string, signal?: AbortSignal,
+  deps: Deps, access: string, project?: string, signal?: AbortSignal, metadata?: Record<string, unknown>, endpoint?: string,
 ): Promise<ProjectDetails & { raw: Record<string, unknown> }> {
-  const raw = await requestJSON(deps, "Project discovery", `${codeAssistBase(deps)}:loadCodeAssist`, {
-    method: "POST", headers: { Authorization: `Bearer ${access}`, "Content-Type": "application/json" },
+  const headers: Record<string, string> = { Authorization: `Bearer ${access}`, "Content-Type": "application/json" }
+  const base = endpoint?.trim() || deps.ccpaBase
+  if (metadata?.[OAUTH_CLIENT_METADATA_KEY] === "unified" && validCloudCodeEndpoint(base)) headers[ACCOUNT_TRACK_HEADER] = accountTrackOf(metadata)
+  const raw = await requestJSON(deps, "Project discovery", `${codeAssistBase(deps, endpoint)}:loadCodeAssist`, {
+    method: "POST", headers,
     body: JSON.stringify({
       metadata: { ideType: "ANTIGRAVITY" },
       mode: "FULL_ELIGIBILITY_CHECK",
@@ -93,13 +140,32 @@ export async function loadCodeAssist(
   }
 }
 
-export async function onboardUser(deps: Deps, access: string, tierId: string, signal?: AbortSignal): Promise<string> {
-  const base = codeAssistBase(deps)
-  const authorization = { Authorization: `Bearer ${access}` }
-  let operation = await requestJSON(deps, "Project onboarding", `${base}:onboardUser`, {
-    method: "POST", headers: { ...authorization, "Content-Type": "application/json" },
-    body: JSON.stringify({ tierId, metadata: { ideType: "ANTIGRAVITY" } }),
-  }, signal)
+export async function onboardUser(deps: Deps, access: string, tierId: string, signal?: AbortSignal, metadata?: Record<string, unknown>, endpoint?: string): Promise<string> {
+  const dynamicEndpoint = validCloudCodeEndpoint(endpoint || "")
+  const dailyEndpoint = validCloudCodeEndpoint(deps.ccpaBase)
+  const bases = dynamicEndpoint && dynamicEndpoint !== dailyEndpoint
+    ? [codeAssistBase(deps, dynamicEndpoint), codeAssistBase(deps, dailyEndpoint)]
+    : [codeAssistBase(deps, dynamicEndpoint || dailyEndpoint)]
+  const authorization: Record<string, string> = { Authorization: `Bearer ${access}` }
+  if (metadata?.[OAUTH_CLIENT_METADATA_KEY] === "unified" && validCloudCodeEndpoint(endpoint || deps.ccpaBase)) {
+    authorization[ACCOUNT_TRACK_HEADER] = accountTrackOf(metadata)
+  }
+  let base = bases[0]
+  let operation: Record<string, unknown>
+  try {
+    operation = await requestJSON(deps, "Project onboarding", `${base}:onboardUser`, {
+      method: "POST", headers: { ...authorization, "Content-Type": "application/json" },
+      body: JSON.stringify({ tierId, metadata: { ideType: "ANTIGRAVITY" } }),
+    }, signal)
+  } catch (error) {
+    const unsupported = error instanceof OAuthRequestError && [error.status, error.responseCode].some((status) => [404, 405, 501].includes(status ?? 0))
+    if (!unsupported || bases.length < 2) throw error
+    base = bases[1]
+    operation = await requestJSON(deps, "Project onboarding", `${base}:onboardUser`, {
+      method: "POST", headers: { ...authorization, "Content-Type": "application/json" },
+      body: JSON.stringify({ tierId, metadata: { ideType: "ANTIGRAVITY" } }),
+    }, signal)
+  }
   const name = asText(operation.name)
   for (let attempts = 0; operation.done !== true && attempts < 30; attempts++) {
     if (!/^operations\/[\w-]+(?:\/[\w-]+)*$/.test(name)) {
@@ -184,21 +250,22 @@ function validateLoginEligibility(raw: Record<string, unknown>, selected: string
   }
 }
 
-export async function fetchLoginProject(deps: Deps, access: string, signal?: AbortSignal): Promise<ProjectDetails> {
-  const first = await loadCodeAssist(deps, access, undefined, signal)
+export async function fetchLoginProject(deps: Deps, access: string, signal?: AbortSignal, metadata?: Record<string, unknown>): Promise<ProjectDetails> {
+  const first = await loadCodeAssist(deps, access, undefined, signal, metadata)
   const tier = selectedLoginTier(first.raw)
   validateLoginEligibility(first.raw, tier)
   const project = { projectId: first.projectId, paidTier: loginTier(first.raw, "paidTier", "paid_tier"), currentTier: loginTier(first.raw, "currentTier", "current_tier") }
   if (!project.projectId) {
     if (!tier) throw loginDenied()
-    project.projectId = await onboardUser(deps, access, tier, signal)
+    const endpoint = validCloudCodeEndpoint(asText(first.raw.endpointUrl) || asText(first.raw.endpoint_url))
+    project.projectId = await onboardUser(deps, access, tier, signal, metadata, endpoint)
     requireLoginProject(project.projectId)
     return project
   }
   requireLoginProject(project.projectId)
   if (project.paidTier) return project
 
-  const second = await loadCodeAssist(deps, access, project.projectId, signal)
+  const second = await loadCodeAssist(deps, access, project.projectId, signal, metadata)
   const secondTier = selectedLoginTier(second.raw) || tier
   if (secondTier !== tier) validateLoginEligibility(first.raw, secondTier)
   validateLoginEligibility(second.raw, secondTier)
@@ -210,10 +277,29 @@ export async function fetchLoginProject(deps: Deps, access: string, signal?: Abo
   }
 }
 
-export function loginResult(tokens: Tokens, accountId: string, project: ProjectDetails): LoginResult {
+export function validCloudCodeEndpoint(raw: string): string {
+  const value = raw.trim().replace(/\/+$/, "")
+  if (!value) return ""
+  try {
+    const url = new URL(value)
+    const host = url.hostname.toLowerCase()
+    const trusted = host === "cloudcode-pa.googleapis.com" || host.endsWith("-cloudcode-pa.googleapis.com") ||
+      host.endsWith(".cloudcode-pa.googleapis.com") || host.endsWith("-cloudcode-pa.sandbox.googleapis.com") ||
+      host.endsWith(".cloudcode-pa.sandbox.googleapis.com")
+    if (url.protocol !== "https:" || !trusted || url.port && url.port !== "443" || url.username || url.href.includes("@") ||
+      url.search || url.hash || url.pathname !== "/") return ""
+    return url.origin
+  } catch { return "" }
+}
+
+function accountTrackOf(metadata: Record<string, unknown>): string {
+  return metadata.account_track === "business" ? "business" : ACCOUNT_TRACK_CONSUMER
+}
+
+export function loginResult(tokens: Tokens, accountId: string, project: ProjectDetails, oauthClient?: string, extra: Record<string, unknown> = {}): LoginResult {
   return {
     type: "oauth", access: tokens.access, expires: tokens.expires, refresh: packRefresh(tokens.refresh, project.projectId),
-    accountId, metadata: { email: accountId, ...project },
+    accountId, metadata: { email: accountId, ...project, ...(oauthClient ? { [OAUTH_CLIENT_METADATA_KEY]: oauthClient } : {}), ...extra },
   }
 }
 
@@ -300,7 +386,9 @@ export async function startLoopbackSignIn(
     }
     if (sessionSignal.aborted) throw new OAuthRequestError("aborted", cancelled().error)
     redirectURI = `http://localhost:${port}${OAUTH_CALLBACK_PATH}`
-    url = buildAuthURL(deps, state, redirectURI, challenge)
+    url = _inputs?.oauth_client?.trim().toLowerCase() === "consumer"
+      ? buildOAuthURL(deps, deps.oauthClientId, SCOPES.join(" "), state, redirectURI, challenge)
+      : buildUnifiedAuthURL(deps, state, redirectURI, challenge)
     sessionSignal.addEventListener("abort", stopWaiting, { once: true })
   } catch (error) {
     if (server.listening) finish(cancelled())
@@ -317,13 +405,22 @@ export async function startLoopbackSignIn(
       const result = await delivery
       if (requestSignal.aborted) return cancelled()
       if ("type" in result) return result
-      const tokens = await exchangeCode(deps, result.code, redirectURI, verifier, requestSignal)
+      const unified = _inputs?.oauth_client?.trim().toLowerCase() !== "consumer"
+      const tokens = unified
+        ? await exchangeUnifiedCode(deps, result.code, redirectURI, verifier, requestSignal)
+        : await exchangeCode(deps, result.code, redirectURI, verifier, requestSignal)
       const accountId = await fetchUserInfo(deps, tokens.access, requestSignal)
       verifiedAccount = accountId
       await assertAccountActive(deps, accountId)
-      const project = await fetchLoginProject(deps, tokens.access, requestSignal)
+      const tokenScope = (tokens as Tokens & { scope?: string }).scope ?? ""
+      const metadata = unified ? {
+        [OAUTH_CLIENT_METADATA_KEY]: "unified",
+        ...(tokenScope ? { scope: tokenScope, aicode_scope_granted: tokenScope.split(/\s+/).includes("https://www.googleapis.com/auth/aicode") } : {}),
+        ...(!tokenScope.split(/\s+/).includes("https://www.googleapis.com/auth/aicode") && tokenScope ? { account_track: "business" } : {}),
+      } : undefined
+      const project = await fetchLoginProject(deps, tokens.access, requestSignal, metadata)
       requireActive(requestSignal)
-      return loginResult(tokens, accountId, project)
+      return loginResult(tokens, accountId, project, unified ? "unified" : undefined, metadata ?? {})
     } catch (error) {
       if (verifiedAccount && error instanceof OAuthRequestError && error.stopReason) {
         await recordAccountDenial(deps, verifiedAccount, error.status ?? 403, JSON.stringify({ error: { details: [{

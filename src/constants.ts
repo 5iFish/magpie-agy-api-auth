@@ -14,6 +14,21 @@ export const SCOPES: string[] = [
 ]
 export const OAUTH_CLIENT_ID = "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com"
 export const OAUTH_CLIENT_SECRET = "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"
+export const UNIFIED_OAUTH_CLIENT_ID = "884354919052-36trc1jjb3tguiac32ov6cod268c5blh.apps.googleusercontent.com"
+export const UNIFIED_OAUTH_CLIENT_SECRET = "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"
+export const FLEXIBLE_API_SCOPE = "https://www.googleapis.com/auth/flexible-api"
+export const UNIFIED_BUSINESS_SCOPES = [
+  "https://www.googleapis.com/auth/cloud-platform",
+  "https://www.googleapis.com/auth/userinfo.email",
+  "https://www.googleapis.com/auth/userinfo.profile",
+  "https://www.googleapis.com/auth/cclog",
+  "https://www.googleapis.com/auth/experimentsandconfigs",
+]
+export const OAUTH_CLIENT_METADATA_KEY = "oauth_client"
+export const OAUTH_CLIENT_UNIFIED = "unified"
+export const ACCOUNT_TRACK_HEADER = "X-Aicode-Account-Track"
+export const ACCOUNT_TRACK_CONSUMER = "consumer"
+export const ACCOUNT_TRACK_BUSINESS = "business"
 export const OAUTH_CALLBACK_PORT = 51121
 export const OAUTH_CALLBACK_PATH = "/oauth-callback"
 export const TOKEN_ENDPOINT = "https://oauth2.googleapis.com/token"

@@ -17,6 +17,30 @@ test("signature cache is opaque, scoped, expiring and explicitly forgettable", (
   expect(cache.recall(scope)).toBe("")
 })
 
+test("server-side tool signatures never attach to functionCall replay and mismatch invalidates its scope", () => {
+  const replay = createSignatureReplay(() => 0)
+  const context = { accountKey: "account:login-1", model: "gemini-3-pro" }
+  const response = replay.createResponseObserver(signedScope, context)
+  response.observe(modelResponse([
+    { functionCall: { id: "function-1", name: "lookup", args: { query: "q" } }, thoughtSignature: "function-signature" },
+    { toolCall: { id: "server-1", name: "google_search" }, thoughtSignature: "server-tool-signature" },
+  ]))
+  response.finalize(true)
+  const request = modelHistory([
+    { functionCall: { id: "function-1", name: "lookup", args: { query: "q" } } },
+    { toolCall: { id: "server-1", name: "google_search" }, thoughtSignature: "server-tool-signature" },
+  ])
+  expect(replay.apply(request, signedScope, context)).toEqual(modelHistory([
+    { functionCall: { id: "function-1", name: "lookup", args: { query: "q" } }, thoughtSignature: "function-signature" },
+    { toolCall: { id: "server-1", name: "google_search" } },
+  ]))
+  replay.invalidate(signedScope, context)
+  expect(replay.apply(request, signedScope, context)).toEqual(modelHistory([
+    { functionCall: { id: "function-1", name: "lookup", args: { query: "q" } }, thoughtSignature: SKIP_THOUGHT_SIGNATURE },
+    { toolCall: { id: "server-1", name: "google_search" } },
+  ]))
+})
+
 test("a recalled live signature survives eviction of the least recently used entry", () => {
   const cache = createSignatureCache(() => 0, 2)
   cache.remember("first", "opaque-1")
